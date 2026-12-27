@@ -41,3 +41,9 @@
 
 gradle testDebugUnitTest assembleRelease --no-daemon
 ```
+
+## 라이선스 (비상업적 이용 전용)
+이 프로젝트는 **[PolyForm Noncommercial License 1.0.0](./LICENSE)**를 따릅니다.
+- 개인적·비상업적 용도의 사용, 수정, 배포는 자유롭게 허용됩니다.
+- 상업적 이용, 유료 판매·재배포, 광고 수익화 및 상용 서비스 연동은 금지됩니다.
+- Escape from Tarkov / Battlestate Games 및 Twitch와 무관한 비공식 개인 프로젝트입니다.
