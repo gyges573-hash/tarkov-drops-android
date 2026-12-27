@@ -337,7 +337,7 @@
                         <TextView
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:text="달성(수령 가능)"
+                            android:text="달성 현황"
                             android:textColor="@color/text_secondary"
                             android:textSize="11sp" />
 
@@ -350,6 +350,14 @@
                             android:textColor="@color/text_muted"
                             android:textSize="15sp"
                             android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/tvReadySubBadge"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:textColor="@color/accent_gold"
+                            android:textSize="10sp"
+                            android:visibility="gone" />
                     </LinearLayout>
                 </LinearLayout>
 

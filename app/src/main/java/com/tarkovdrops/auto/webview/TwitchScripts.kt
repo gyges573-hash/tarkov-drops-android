@@ -493,8 +493,15 @@ object TwitchScripts {
             arenaInProgress: false,
             needsAccountLink: false,
             readyToClaimCount: 0,
+            inProgressDropCount: 0,
+            claimedInCampaignCount: 0,
+            completedDropCount: 0,
+            totalDropCount: 0,
             maxProgressPct: -1,
             readyDrops: [],
+            claimedDrops: [],
+            inProgressDrops: [],
+            campaignTitles: [],
             progressSummaries: []
           };
 
@@ -625,6 +632,11 @@ object TwitchScripts {
               const gameTag = gKey === 'arena' ? '[아레나]' : '[본편]';
               const cText = container.innerText || '';
 
+              const firstLine = normText((cText.split('\n').map(x => x.trim()).filter(Boolean)[0]) || '');
+              if (firstLine && firstLine.length <= 90) {
+                out.campaignTitles.push(gameTag + ' ' + firstLine);
+              }
+
               if (/연결|connect/i.test(cText) && /계정|account|게임\s*계정/i.test(cText)) {
                 const connectEl = Array.from(container.querySelectorAll('a, button')).find(el =>
                   /^(연결|연동|connect)$/i.test(normText(el.innerText))
@@ -634,11 +646,13 @@ object TwitchScripts {
 
               const buttons = Array.from(container.querySelectorAll('button'));
               const handledBtns = new Set();
+              const claimBtnsInContainer = [];
               for (const btn of buttons) {
                 if (handledBtns.has(btn)) continue;
                 handledBtns.add(btn);
                 const label = normText(btn.innerText || btn.textContent || btn.getAttribute('aria-label') || '');
                 if (isButtonClickable(btn) && isClaimButton(btn)) {
+                  claimBtnsInContainer.push(btn);
                   const rewardHint = extractRewardHint(btn, label, container);
                   const baseLabel = gameTag + ' ' + (rewardHint || ('Tarkov Drop #' + (readyIdx + 1)));
                   const seenCount = (usedNameCounts.get(baseLabel) || 0) + 1;
@@ -651,6 +665,8 @@ object TwitchScripts {
               }
 
               let hasIncomplete = false;
+              let containerInProgress = 0;
+              let containerBar100 = 0;
               const bars = Array.from(container.querySelectorAll('[role="progressbar"]'));
               for (const bar of bars) {
                 const now = bar.getAttribute('aria-valuenow');
@@ -658,34 +674,130 @@ object TwitchScripts {
                   const pct = parseInt(now, 10);
                   if (!isNaN(pct) && pct < 100) {
                     hasIncomplete = true;
+                    containerInProgress += 1;
                     if (pct > out.maxProgressPct) out.maxProgressPct = pct;
+                  } else if (!isNaN(pct) && pct >= 100) {
+                    containerBar100 += 1;
                   }
-                  const parentTxt = (bar.parentElement && bar.parentElement.parentElement)
-                    ? normText(bar.parentElement.parentElement.innerText)
-                    : '';
-                  out.progressSummaries.push(gameTag + ' ' + (parentTxt.slice(0, 62) || (now + '%')));
+                  // Find tightest individual reward card text for this progressbar
+                  let cardTxt = '';
+                  let cur = bar.parentElement;
+                  for (let k = 0; k < 5 && cur && cur !== container; k++) {
+                    const barCountHere = cur.querySelectorAll('[role="progressbar"]').length;
+                    if (barCountHere > 1) break;
+                    const t = normText(cur.innerText || '');
+                    if (t.length >= 2 && t.length <= 120) cardTxt = t;
+                    cur = cur.parentElement;
+                  }
+                  const summaryEntry = gameTag + ' ' + (cardTxt.slice(0, 56) || (now + '%'));
+                  out.progressSummaries.push(summaryEntry);
+                  if (!isNaN(pct) && pct < 100) {
+                    out.inProgressDrops.push(summaryEntry);
+                  } else if (!isNaN(pct) && pct >= 100) {
+                    out.claimedDrops.push(summaryEntry);
+                  }
                 }
               }
 
-              if (bars.length === 0) {
+              if (bars.length === 0 && claimBtnsInContainer.length === 0) {
                 const pctMatches = cText.match(/\d{1,3}%/g);
                 if (pctMatches && pctMatches.length > 0) {
                   for (const m of pctMatches) {
                     const pct = parseInt(m, 10);
                     if (!isNaN(pct) && pct < 100) {
                       hasIncomplete = true;
+                      containerInProgress += 1;
                       if (pct > out.maxProgressPct) out.maxProgressPct = pct;
                     }
                   }
-                  out.progressSummaries.push(gameTag + ' 진행률 ' + pctMatches.slice(0, 3).join(' / '));
+                  const summaryEntry = gameTag + ' 진행률 ' + pctMatches.slice(0, 3).join(' / ');
+                  out.progressSummaries.push(summaryEntry);
+                  out.inProgressDrops.push(summaryEntry);
                 }
               }
+
+              // Count total reward tiles in this campaign's reward grid to detect already-claimed tiles too
+              let containerClaimed = containerBar100;
+              const sampleAnchor = bars[0] || claimBtnsInContainer[0];
+              if (sampleAnchor) {
+                // Find the individual reward tile, then inspect its parent grid's children
+                let tile = sampleAnchor;
+                for (let k = 0; k < 6 && tile && tile.parentElement && tile.parentElement !== container; k++) {
+                  const p = tile.parentElement;
+                  const pChildren = Array.from(p.children || []);
+                  const matchingSiblings = pChildren.filter(ch => {
+                    const hasBar = Boolean(ch.querySelector && ch.querySelector('[role="progressbar"]'));
+                    const hasClaim = Boolean(ch.querySelector && Array.from(ch.querySelectorAll('button')).some(b => isClaimButton(b)));
+                    const hasMedia = Boolean(ch.querySelector && ch.querySelector('img, svg'));
+                    const tLen = normText(ch.innerText || '').length;
+                    return hasBar || hasClaim || (hasMedia && tLen >= 2 && tLen <= 120);
+                  });
+                  if (matchingSiblings.length >= (bars.length + claimBtnsInContainer.length) && matchingSiblings.length >= 1) {
+                    let claimedTiles = 0;
+                    for (const ch of matchingSiblings) {
+                      const chBar = ch.querySelector('[role="progressbar"]');
+                      const chClaim = Array.from(ch.querySelectorAll('button')).some(b => isClaimButton(b));
+                      if (!chBar && !chClaim) {
+                        claimedTiles += 1;
+                        const chTxt = normText(ch.innerText || '').slice(0, 56);
+                        out.claimedDrops.push(gameTag + ' ' + (chTxt || ('수령 완료 #' + claimedTiles)));
+                      }
+                    }
+                    if (claimedTiles > containerClaimed) containerClaimed = claimedTiles;
+                    break;
+                  }
+                  tile = p;
+                }
+              }
+
+              out.inProgressDropCount += containerInProgress;
+              out.claimedInCampaignCount += containerClaimed;
 
               if (hasIncomplete) {
                 if (gKey === 'arena') out.arenaInProgress = true;
                 if (gKey === 'eft') out.eftInProgress = true;
               }
             }
+
+            out.completedDropCount = out.readyToClaimCount + out.claimedInCampaignCount;
+            out.totalDropCount = out.inProgressDropCount + out.completedDropCount;
+
+            // Also scan Twitch's "Claimed / 수령함" section at the bottom of /drops/inventory
+            // so already-claimed Tarkov/Arena drops appear under [수령 완료] in the drop list dialog.
+            try {
+              const claimedHeadings = Array.from(main.querySelectorAll('h1, h2, h3, h4, p, span')).filter(el =>
+                /^(수령함|획득한\s*보상|claimed)$/i.test(normText(el.innerText || ''))
+              );
+              const claimedSeen = new Set(out.claimedDrops);
+              for (const h of claimedHeadings) {
+                const sec = h.parentElement && h.parentElement.parentElement ? h.parentElement.parentElement : h.parentElement;
+                if (!sec) continue;
+                const cards = Array.from(sec.querySelectorAll('div, li, article'));
+                for (const card of cards) {
+                  const ct = normText(card.innerText || '');
+                  if (ct.length < 6 || ct.length > 160) continue;
+                  if (card.querySelector('[role="progressbar"]')) continue;
+                  const gKey = classifyGame('', ct);
+                  if (!matchesMode(gKey, targetMode)) continue;
+                  // Prefer leaf-ish reward cards (no nested block card matching the game inside)
+                  if (Array.from(card.querySelectorAll('div, li, article')).some(ch => {
+                    const t2 = normText(ch.innerText || '');
+                    return t2.length >= 6 && t2.length <= 160 && matchesMode(classifyGame('', t2), targetMode);
+                  })) continue;
+                  const gTag = gKey === 'arena' ? '[아레나]' : '[본편]';
+                  const cleanTitle = ct
+                    .replace(/Escape from Tarkov: Arena|Escape from Tarkov|이스케이프 프롬 타르코프/gi, '')
+                    .replace(/\s+/g, ' ')
+                    .trim()
+                    .slice(0, 56);
+                  const entry = gTag + ' ' + (cleanTitle || 'Tarkov Drop');
+                  if (!claimedSeen.has(entry) && out.claimedDrops.length < 30) {
+                    claimedSeen.add(entry);
+                    out.claimedDrops.push(entry);
+                  }
+                }
+              }
+            } catch (e) {}
           } catch (e) {
             out.progressSummaries.push('파싱 오류: ' + String(e));
           }

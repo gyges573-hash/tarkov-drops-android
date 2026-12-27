@@ -767,9 +767,15 @@ class MainActivity : AppCompatActivity() {
                 binding.btnToggleService.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
             }
             ServiceMode.WAITING_FOR_DROPS -> {
-                binding.tvServiceBadge.text = "대기 중"
-                binding.tvServiceBadge.setBackgroundResource(R.drawable.bg_badge_waiting)
-                binding.tvServiceBadge.setTextColor(ContextCompat.getColor(this, R.color.accent_gold))
+                if (status.allDropsCompleted) {
+                    binding.tvServiceBadge.text = "달성 완료"
+                    binding.tvServiceBadge.setBackgroundResource(R.drawable.bg_badge_running)
+                    binding.tvServiceBadge.setTextColor(ContextCompat.getColor(this, R.color.status_ok))
+                } else {
+                    binding.tvServiceBadge.text = "대기 중"
+                    binding.tvServiceBadge.setBackgroundResource(R.drawable.bg_badge_waiting)
+                    binding.tvServiceBadge.setTextColor(ContextCompat.getColor(this, R.color.accent_gold))
+                }
 
                 binding.btnToggleService.text = "자동 실행 중지"
                 binding.btnToggleService.backgroundTintList =
@@ -792,26 +798,59 @@ class MainActivity : AppCompatActivity() {
         binding.btnSwitchChannelNow.alpha = if (status.mode == ServiceMode.WATCHING) 1.0f else 0.45f
 
         binding.tvCurrentChannel.text = status.currentChannel
-        binding.tvReadyCount.text = "${status.readyToClaimCount}개"
+        binding.tvReadyCount.text = when {
+            status.totalDropCount > 0 -> "${status.completedDropCount} / ${status.totalDropCount}개"
+            status.readyToClaimCount > 0 -> "${status.readyToClaimCount}개"
+            else -> "0개"
+        }
         binding.tvReadyCount.setTextColor(
             ContextCompat.getColor(
                 this,
-                if (status.readyToClaimCount > 0) R.color.accent_gold else R.color.text_muted
+                when {
+                    status.allDropsCompleted -> R.color.status_ok
+                    status.completedDropCount > 0 || status.readyToClaimCount > 0 -> R.color.accent_gold
+                    else -> R.color.text_muted
+                }
             )
         )
+        val claimedShown = status.claimedDropNames.size
+        if (status.readyToClaimCount > 0 && claimedShown > 0) {
+            binding.tvReadySubBadge.visibility = View.VISIBLE
+            binding.tvReadySubBadge.text = "달성 ${status.readyToClaimCount} · 수령 $claimedShown"
+        } else if (status.readyToClaimCount > 0) {
+            binding.tvReadySubBadge.visibility = View.VISIBLE
+            binding.tvReadySubBadge.text = "수령 대기 ${status.readyToClaimCount}개"
+        } else if (status.allDropsCompleted && status.totalDropCount > 0) {
+            binding.tvReadySubBadge.visibility = View.VISIBLE
+            binding.tvReadySubBadge.text = "전체 달성 · 시청 중단"
+        } else if (claimedShown > 0) {
+            binding.tvReadySubBadge.visibility = View.VISIBLE
+            binding.tvReadySubBadge.text = "수령 완료 ${claimedShown}개"
+        } else {
+            binding.tvReadySubBadge.visibility = View.GONE
+        }
+
         binding.tvDropProgress.text = status.dropProgressText
         binding.tvPlayerState.text = status.playerState
         binding.tvPerfStats.text = status.perfStatsText
 
-        binding.tvClaimModeHint.text = if (status.readyToClaimCount > 0) {
-            "달성 ${status.readyToClaimCount}개 대기 중 · 트위치에서 바로 수령하세요"
-        } else {
-            "100% 달성 시 알림 · 트위치에서 바로 수령"
+        binding.tvClaimModeHint.text = when {
+            status.allDropsCompleted && status.readyToClaimCount > 0 ->
+                "전체 달성 완료 · 시청 중단 · ${status.readyToClaimCount}개 수령 대기"
+            status.allDropsCompleted ->
+                "전체 달성 완료 · 시청 중단 · 새 드롭스 자동 체크 중"
+            status.readyToClaimCount > 0 ->
+                "수령 대기 ${status.readyToClaimCount}개 · 트위치에서 바로 수령하세요"
+            status.totalDropCount > 0 ->
+                "${status.totalDropCount}개 중 ${status.completedDropCount}개 달성 · 남은 ${status.remainingDropCount}개 진행 중"
+            else ->
+                "100% 달성 시 알림 · 전체 달성 시 자동 시청 중단"
         }
-        binding.btnSelectClaim.text = if (status.readyToClaimCount > 0) {
-            "달성 목록 (${status.readyToClaimCount})"
-        } else {
-            "달성 목록"
+        val listTotal = status.readyDropNames.size + status.inProgressDropNames.size + status.claimedDropNames.size
+        binding.btnSelectClaim.text = when {
+            status.totalDropCount > 0 -> "달성 목록 (${status.completedDropCount}/${status.totalDropCount})"
+            listTotal > 0 -> "달성 목록 ($listTotal)"
+            else -> "달성 목록"
         }
 
         binding.tvLogHeader.text = "실행 로그 (${status.logs.size}건)"
@@ -827,22 +866,67 @@ class MainActivity : AppCompatActivity() {
 
     private fun openReadyDropsDialog() {
         val status = DropsStateRepository.state.value
-        val items = status.readyDropNames
-        if (items.isEmpty()) {
+        val ready = status.readyDropNames
+        val inProgress = status.inProgressDropNames
+        val claimed = status.claimedDropNames
+
+        if (ready.isEmpty() && inProgress.isEmpty() && claimed.isEmpty()) {
             if (status.isRunning) {
                 sendServiceAction(DropsForegroundService.ACTION_CHECK_INVENTORY)
-                Toast.makeText(this, "달성된 드롭스가 없어 인벤토리를 새로 확인합니다.", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "인벤토리 목록을 새로 불러오는 중입니다.", Toast.LENGTH_SHORT).show()
             } else {
-                Toast.makeText(this, "현재 수령 가능한 달성 드롭스가 없습니다.", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "조회된 드롭스 목록이 없습니다. 자동 실행 후 확인해 주세요.", Toast.LENGTH_SHORT).show()
             }
             return
         }
 
+        val summaryTitle = if (status.totalDropCount > 0) {
+            "드롭스 목록 (${status.completedDropCount}/${status.totalDropCount} 달성)"
+        } else {
+            "드롭스 목록"
+        }
+
+        val body = buildString {
+            append("[달성 완료 · 수령 대기 (${ready.size}개)]\n")
+            if (ready.isEmpty()) {
+                append("  • 없음\n")
+            } else {
+                for (item in ready) {
+                    append("  ★ ").append(item).append("\n")
+                }
+            }
+
+            append("\n[받을 수 있는 드롭스 · 진행 중 (${inProgress.size}개)]\n")
+            if (inProgress.isEmpty()) {
+                append(if (status.allDropsCompleted) "  • 모두 달성 완료!\n" else "  • 없음\n")
+            } else {
+                for (item in inProgress) {
+                    append("  • ").append(item).append("\n")
+                }
+            }
+
+            append("\n[수령 완료 (${claimed.size}개)]\n")
+            if (claimed.isEmpty()) {
+                append("  • 없음")
+            } else {
+                for ((idx, item) in claimed.withIndex()) {
+                    if (idx > 0) append("\n")
+                    append("  ✓ ").append(item)
+                }
+            }
+        }
+
         MaterialAlertDialogBuilder(this)
-            .setTitle("달성 완료 드롭스 (${items.size}개)")
-            .setItems(items.toTypedArray(), null)
+            .setTitle(summaryTitle)
+            .setMessage(body)
             .setPositiveButton("트위치에서 바로 받기") { _, _ ->
                 openInventoryCustomTab()
+            }
+            .setNeutralButton("새로고침") { _, _ ->
+                if (status.isRunning) {
+                    sendServiceAction(DropsForegroundService.ACTION_CHECK_INVENTORY)
+                    Toast.makeText(this, "인벤토리를 새로 확인합니다.", Toast.LENGTH_SHORT).show()
+                }
             }
             .setNegativeButton("닫기", null)
             .show()

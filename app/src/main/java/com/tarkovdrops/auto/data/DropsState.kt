@@ -23,6 +23,12 @@ data class DropsStatus(
     val dropProgressText: String = "진행 중인 드롭스 없음",
     val readyToClaimCount: Int = 0,
     val readyDropNames: List<String> = emptyList(),
+    val claimedDropNames: List<String> = emptyList(),
+    val inProgressDropNames: List<String> = emptyList(),
+    val completedDropCount: Int = 0,
+    val totalDropCount: Int = 0,
+    val remainingDropCount: Int = 0,
+    val allDropsCompleted: Boolean = false,
     val needsLogin: Boolean = false,
     val logs: List<String> = emptyList()
 ) {
