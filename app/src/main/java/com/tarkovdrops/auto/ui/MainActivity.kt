@@ -31,8 +31,11 @@ import com.tarkovdrops.auto.R
 import com.tarkovdrops.auto.data.AppPrefs
 import com.tarkovdrops.auto.data.DropsStateRepository
 import com.tarkovdrops.auto.data.DropsStatus
+import com.tarkovdrops.auto.data.ReleaseInfo
 import com.tarkovdrops.auto.data.ServiceMode
 import com.tarkovdrops.auto.data.TargetGame
+import com.tarkovdrops.auto.data.UpdateCheckResult
+import com.tarkovdrops.auto.data.UpdateChecker
 import com.tarkovdrops.auto.databinding.ActivityMainBinding
 import com.tarkovdrops.auto.service.DropsForegroundService
 import com.tarkovdrops.auto.webview.BackgroundWebView
@@ -76,6 +79,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private lateinit var prefs: AppPrefs
     private var bsgCheckJob: Job? = null
+    private var updateCheckJob: Job? = null
 
     private var guidedPermFlowActive = false
     private var autoStartAfterPerms = false
@@ -108,6 +112,8 @@ class MainActivity : AppCompatActivity() {
 
         setupInputsAndListeners()
         observeDropsState()
+        binding.tvAppVersion.text = "버전 v${currentAppVersion()}"
+        checkForUpdates(manual = false)
     }
 
     override fun onResume() {
@@ -144,6 +150,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         bsgCheckJob?.cancel()
+        updateCheckJob?.cancel()
         super.onDestroy()
     }
 
@@ -277,6 +284,108 @@ class MainActivity : AppCompatActivity() {
         binding.btnClearLog.setOnClickListener {
             DropsStateRepository.clearLogs()
         }
+
+        binding.btnCheckUpdate.setOnClickListener {
+            checkForUpdates(manual = true)
+        }
+
+        binding.btnOpenGithub.setOnClickListener {
+            openExternalUrl(UpdateChecker.GITHUB_REPO_URL)
+        }
+    }
+
+    private fun currentAppVersion(): String = try {
+        @Suppress("DEPRECATION")
+        packageManager.getPackageInfo(packageName, 0).versionName ?: "3.4.0"
+    } catch (_: Exception) {
+        "3.4.0"
+    }
+
+    private fun openExternalUrl(url: String) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (_: Exception) {
+            Toast.makeText(this, "브라우저를 열 수 없습니다.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun checkForUpdates(manual: Boolean) {
+        if (updateCheckJob?.isActive == true) return
+        val currentVer = currentAppVersion()
+        if (manual) {
+            binding.btnCheckUpdate.isEnabled = false
+            binding.tvUpdateStatus.text = "확인 중..."
+            binding.tvUpdateStatus.setTextColor(ContextCompat.getColor(this, R.color.accent_gold))
+        }
+
+        updateCheckJob = lifecycleScope.launch {
+            val result = UpdateChecker.checkLatestRelease(currentVer)
+            binding.btnCheckUpdate.isEnabled = true
+
+            when (result) {
+                is UpdateCheckResult.UpdateAvailable -> {
+                    val rel = result.release
+                    binding.tvUpdateStatus.text = "새 버전 ${rel.tagName}"
+                    binding.tvUpdateStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_gold))
+                    DropsStateRepository.log("새 버전 발견: ${rel.tagName} (현재 v$currentVer)")
+                    showUpdateAvailableDialog(rel, currentVer)
+                }
+                is UpdateCheckResult.UpToDate -> {
+                    binding.tvUpdateStatus.text = "최신 버전"
+                    binding.tvUpdateStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.status_ok))
+                    if (manual) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "현재 최신 버전입니다 (v$currentVer)",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+                is UpdateCheckResult.Error -> {
+                    binding.tvUpdateStatus.text = "확인 실패"
+                    binding.tvUpdateStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_muted))
+                    if (manual) {
+                        Toast.makeText(this@MainActivity, result.message, Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun showUpdateAvailableDialog(release: ReleaseInfo, currentVer: String) {
+        val summary = release.notes
+            .lineSequence()
+            .filter { it.isNotBlank() }
+            .take(8)
+            .joinToString("\n")
+            .take(450)
+
+        val message = buildString {
+            append("현재 버전: v$currentVer\n")
+            append("최신 버전: ${release.tagName}\n")
+            if (summary.isNotBlank()) {
+                append("\n").append(summary)
+            }
+        }
+
+        val builder = MaterialAlertDialogBuilder(this)
+            .setTitle("새 버전 업데이트 (${release.tagName})")
+            .setMessage(message)
+
+        if (!release.apkDownloadUrl.isNullOrBlank()) {
+            builder.setPositiveButton("APK 바로 받기") { _, _ ->
+                openExternalUrl(release.apkDownloadUrl)
+            }
+            builder.setNeutralButton("GitHub 릴리스") { _, _ ->
+                openExternalUrl(release.releaseUrl)
+            }
+        } else {
+            builder.setPositiveButton("GitHub 릴리스 열기") { _, _ ->
+                openExternalUrl(release.releaseUrl)
+            }
+        }
+
+        builder.setNegativeButton("나중에", null).show()
     }
 
     private fun proceedStartService() {

@@ -127,11 +127,29 @@ object TwitchScripts {
               m.addEventListener('volumechange', enforce, { passive: true });
               m.addEventListener('play', enforce, { passive: true });
               m.addEventListener('loadedmetadata', enforce, { passive: true });
+              m.addEventListener('ended', () => {
+                try {
+                  if (window.TarkovBridge && typeof window.TarkovBridge.onStreamEnded === 'function') {
+                    window.TarkovBridge.onStreamEnded('video_ended');
+                  }
+                } catch (e) {}
+              }, { passive: true });
             };
 
             document.querySelectorAll('video, audio').forEach(lockMedia);
 
             if (!window.__tarkovMediaObserver && document.documentElement) {
+              const notifyOfflineIfDetected = () => {
+                try {
+                  if (window.__tarkovOfflineNotified) return;
+                  if (document.querySelector('.channel-status-info--offline, [data-a-target="home-offline-carousel"]')) {
+                    window.__tarkovOfflineNotified = true;
+                    if (window.TarkovBridge && typeof window.TarkovBridge.onStreamEnded === 'function') {
+                      window.TarkovBridge.onStreamEnded('offline_banner');
+                    }
+                  }
+                } catch (e) {}
+              };
               const obs = new MutationObserver((muts) => {
                 for (const mut of muts) {
                   for (const node of mut.addedNodes) {
@@ -144,9 +162,11 @@ object TwitchScripts {
                     }
                   }
                 }
+                notifyOfflineIfDetected();
               });
               obs.observe(document.documentElement, { childList: true, subtree: true });
               window.__tarkovMediaObserver = obs;
+              notifyOfflineIfDetected();
             }
           } catch (e) {}
 

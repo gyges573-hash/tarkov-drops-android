@@ -19,6 +19,7 @@ import android.view.Gravity
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -41,6 +42,7 @@ import com.tarkovdrops.auto.webview.TwitchConfig
 import com.tarkovdrops.auto.webview.TwitchScripts
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -50,6 +52,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.text.SimpleDateFormat
@@ -89,6 +92,8 @@ class DropsForegroundService : LifecycleService() {
     private val watchMutex = Mutex()
     private val inventoryMutex = Mutex()
     private val campaignMutex = Mutex()
+    private val instantSwitchSignal = Channel<Unit>(Channel.CONFLATED)
+    private var lastStreamEndedSignalAt: Long = 0L
 
     private var currentMode: ServiceMode = ServiceMode.IDLE
     private var activeChannel: String? = null
@@ -844,10 +849,28 @@ class DropsForegroundService : LifecycleService() {
         watchWebView = null
     }
 
+    private inner class WatchJsBridge {
+        @JavascriptInterface
+        fun onStreamEnded(reason: String?) {
+            val now = System.currentTimeMillis()
+            if (currentMode != ServiceMode.WATCHING || isScanningDom) return
+            if (now - lastStreamEndedSignalAt < 8_000L) return
+            val currentCh = activeChannel ?: return
+            lastStreamEndedSignalAt = now
+            DropsStateRepository.log("방송 종료 즉시 감지 ($currentCh · ${reason ?: "ended"}) -> 다른 방송으로 전환")
+            putOnCooldown(currentCh)
+            activeChannel = null
+            isHealthyStreaming = false
+            instantSwitchSignal.trySend(Unit)
+        }
+    }
+
+    @SuppressLint("JavascriptInterface")
     private fun createManagedWebView(isWatchView: Boolean): BackgroundWebView {
         return BackgroundWebView(this).apply {
             if (isWatchView) {
                 setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                addJavascriptInterface(WatchJsBridge(), "TarkovBridge")
             } else {
                 setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
             }
@@ -1045,14 +1068,26 @@ class DropsForegroundService : LifecycleService() {
             }
 
             if (activeChannel == null) {
+                // Drain any pending instant-switch signals before opening the next channel
+                while (instantSwitchSignal.tryReceive().isSuccess) {
+                    // drained
+                }
                 findAndOpenTargetChannel()
-                delay(HEALTH_RECOVER_MS)
+                if (activeChannel != null) {
+                    withTimeoutOrNull(HEALTH_RECOVER_MS) { instantSwitchSignal.receive() }
+                } else {
+                    delay(HEALTH_RECOVER_MS)
+                }
                 continue
             }
 
             checkWatchHealth()
+            if (activeChannel == null) {
+                // Zero-delay immediate channel switch when offline/game-change/error/stall is detected
+                continue
+            }
             val nextDelay = if (isHealthyStreaming) HEALTH_STEADY_MS else HEALTH_RECOVER_MS
-            delay(nextDelay)
+            withTimeoutOrNull(nextDelay) { instantSwitchSignal.receive() }
         }
     }
 
@@ -1658,7 +1693,7 @@ class DropsForegroundService : LifecycleService() {
         private const val NOTIFICATION_ID_DROPS_STARTED = 1004
 
         private const val HEALTH_STEADY_MS = 60_000L
-        private const val HEALTH_RECOVER_MS = 20_000L
+        private const val HEALTH_RECOVER_MS = 12_000L
 
         private const val INVENTORY_NEAR_COMPLETE_MS = 90_000L
         private const val INVENTORY_NORMAL_MS = 300_000L
