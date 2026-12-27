@@ -773,9 +773,20 @@ class DropsForegroundService : LifecycleService() {
         val subText: String
     )
 
-    private fun postAlertNotification(id: Int, title: String, content: String) {
-        val openIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+    private fun postAlertNotification(
+        id: Int,
+        title: String,
+        content: String,
+        targetUrl: String? = null
+    ) {
+        val openIntent = if (!targetUrl.isNullOrBlank()) {
+            Intent(Intent.ACTION_VIEW, android.net.Uri.parse(targetUrl)).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+        } else {
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
         }
         val openPi = PendingIntent.getActivity(
             this,
@@ -1557,6 +1568,10 @@ class DropsForegroundService : LifecycleService() {
                             if (rej.isNotBlank()) lastRejectReason = rej
                             val loading = verify.optInt("loadingCount", 0)
                             if (remainingCount <= 0) break
+                            if (lastGqlError.contains("integrity", ignoreCase = true)) {
+                                // Twitch anti-bot integrity gate rejected embedded WebView claim — do not retry in loop
+                                break
+                            }
                             if (attempt == 1 && loading == 0) {
                                 // Retry click once only if button is NOT still loading
                                 evalWebViewJson(tempWebView, TwitchScripts.RETRY_PENDING_CLAIMS_JS)
@@ -1593,6 +1608,23 @@ class DropsForegroundService : LifecycleService() {
                         )
                     } else if (lastRejectReason.isNotBlank()) {
                         DropsStateRepository.log("수령 제외: $lastRejectReason")
+                    } else if (lastGqlError.contains("integrity", ignoreCase = true)) {
+                        val readyCnt = maxOf(finalReadyNames.size, remainingCount)
+                        val previewNames = finalReadyNames.take(3).joinToString(", ")
+                        DropsStateRepository.log("트위치 보안 검증(Integrity)으로 WebView 자동 수령 제한 · 달성 ${readyCnt}개 대기 (트위치에서 바로 받기 이용)")
+                        if (readyCnt != lastReadyToClaimAlertCount || manual) {
+                            lastReadyToClaimAlertCount = readyCnt
+                            postAlertNotification(
+                                NOTIFICATION_ID_CLAIMED,
+                                "드롭스 ${readyCnt}개 달성 완료 · 눌러서 바로 수령",
+                                if (previewNames.isNotBlank()) {
+                                    "$previewNames · 트위치 인벤토리에서 '지금 받기'를 눌러 수령하세요."
+                                } else {
+                                    "트위치 인벤토리에서 '지금 받기'를 눌러 수령하세요."
+                                },
+                                targetUrl = TwitchConfig.TWITCH_INVENTORY_URL
+                            )
+                        }
                     } else if (remainingCount > 0) {
                         val gqlDiag = listOfNotNull(
                             "GQL ${lastGqlSucceeded}/${lastGqlAttempted}".takeIf { lastGqlAttempted > 0 },
@@ -1606,11 +1638,17 @@ class DropsForegroundService : LifecycleService() {
                 } else if (!autoClaim && readyToClaim > 0) {
                     if (readyToClaim != lastReadyToClaimAlertCount || manual) {
                         lastReadyToClaimAlertCount = readyToClaim
-                        DropsStateRepository.log("수령 대기 ${readyToClaim}개 (자동 수령 OFF)")
+                        val previewNames = finalReadyNames.take(3).joinToString(", ")
+                        DropsStateRepository.log("달성 완료 ${readyToClaim}개 대기 중 ($previewNames)")
                         postAlertNotification(
                             NOTIFICATION_ID_CLAIMED,
-                            "수령 가능한 드롭스 ${readyToClaim}개",
-                            "자동 수령이 꺼져 있습니다. 트위치 인벤토리에서 수령하세요."
+                            "드롭스 ${readyToClaim}개 달성 완료 · 눌러서 수령",
+                            if (previewNames.isNotBlank()) {
+                                "$previewNames · 탭하면 트위치 인벤토리가 바로 열립니다."
+                            } else {
+                                "탭하면 트위치 인벤토리가 바로 열립니다."
+                            },
+                            targetUrl = TwitchConfig.TWITCH_INVENTORY_URL
                         )
                     }
                 } else if (readyToClaim == 0) {

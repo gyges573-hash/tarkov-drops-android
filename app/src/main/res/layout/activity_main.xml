@@ -350,15 +350,19 @@
                     </LinearLayout>
 
                     <LinearLayout
+                        android:id="@+id/layoutClaimedCount"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
+                        android:background="?attr/selectableItemBackgroundBorderless"
+                        android:clickable="true"
+                        android:focusable="true"
                         android:gravity="end"
                         android:orientation="vertical">
 
                         <TextView
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:text="수령 완료"
+                            android:text="수령 완료 ↺"
                             android:textColor="@color/text_secondary"
                             android:textSize="11sp" />
 
@@ -371,6 +375,13 @@
                             android:textColor="@color/status_ok"
                             android:textSize="15sp"
                             android:textStyle="bold" />
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="탭 초기화"
+                            android:textColor="@color/text_muted"
+                            android:textSize="9sp" />
                     </LinearLayout>
                 </LinearLayout>
 
@@ -403,14 +414,29 @@
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/btnSelectClaim"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="wrap_content"
+                        android:layout_height="34dp"
+                        android:layout_marginEnd="6dp"
+                        android:insetTop="0dp"
+                        android:insetBottom="0dp"
+                        android:minWidth="0dp"
+                        android:paddingHorizontal="10dp"
+                        android:text="달성 목록"
+                        android:textColor="@color/text_primary"
+                        android:textSize="11sp"
+                        app:strokeColor="@color/stroke_subtle" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnOpenInventory"
                         style="@style/Widget.Material3.Button.TonalButton"
                         android:layout_width="wrap_content"
                         android:layout_height="34dp"
                         android:insetTop="0dp"
                         android:insetBottom="0dp"
                         android:minWidth="0dp"
-                        android:paddingHorizontal="12dp"
-                        android:text="선택 수령"
+                        android:paddingHorizontal="10dp"
+                        android:text="트위치에서 받기"
                         android:textSize="11sp" />
                 </LinearLayout>
 

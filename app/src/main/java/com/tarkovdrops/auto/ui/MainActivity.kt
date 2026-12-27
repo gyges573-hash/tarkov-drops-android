@@ -304,7 +304,11 @@ class MainActivity : AppCompatActivity() {
             openSelectClaimDialog()
         }
 
-        binding.tvClaimedCount.setOnClickListener {
+        binding.btnOpenInventory.setOnClickListener {
+            openExternalUrl(TwitchConfig.TWITCH_INVENTORY_URL)
+        }
+
+        binding.layoutClaimedCount.setOnClickListener {
             MaterialAlertDialogBuilder(this)
                 .setTitle("누적 수령 횟수 초기화")
                 .setMessage("현재 표시된 누적 수령 횟수(${prefs.totalClaimedCount}개)를 0개로 초기화할까요?\n(실제 트위치/인게임 드롭스에는 영향이 없습니다.)")
@@ -812,9 +816,9 @@ class MainActivity : AppCompatActivity() {
                 "선택 수령 모드 · 100% 달성 시 목록에 모아두고 직접 선택"
         }
         binding.btnSelectClaim.text = if (status.readyToClaimCount > 0) {
-            "선택 수령 (${status.readyToClaimCount})"
+            "달성 목록 (${status.readyToClaimCount})"
         } else {
-            "선택 수령"
+            "달성 목록"
         }
 
         binding.tvLogHeader.text = "실행 로그 (${status.logs.size}건)"
@@ -845,11 +849,14 @@ class MainActivity : AppCompatActivity() {
         val checked = BooleanArray(labels.size) { true }
 
         MaterialAlertDialogBuilder(this)
-            .setTitle("달성한 드롭스 선택 수령 (${labels.size}개)")
+            .setTitle("달성한 드롭스 목록 (${labels.size}개)")
             .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
                 checked[which] = isChecked
             }
-            .setPositiveButton("선택 항목 수령") { _, _ ->
+            .setPositiveButton("트위치에서 바로 받기") { _, _ ->
+                openExternalUrl(TwitchConfig.TWITCH_INVENTORY_URL)
+            }
+            .setNeutralButton("앱 내 선택 수령 시도") { _, _ ->
                 val chosen = ArrayList<String>()
                 for (i in labels.indices) {
                     if (checked[i]) chosen.add(labels[i])
@@ -860,10 +867,7 @@ class MainActivity : AppCompatActivity() {
                     requestClaimSelected(chosen)
                 }
             }
-            .setNeutralButton("전체 수령") { _, _ ->
-                requestClaimSelected(ArrayList(items))
-            }
-            .setNegativeButton("취소", null)
+            .setNegativeButton("닫기", null)
             .show()
     }
 
