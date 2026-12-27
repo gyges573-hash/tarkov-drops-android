@@ -278,12 +278,26 @@ object TwitchScripts {
               result.offline = true;
             }
 
-            // 7) Verify streamer is playing matching Tarkov game (EFT vs Arena)
-            const gameLink = document.querySelector('a[data-a-target="stream-game-link"]');
-            if (gameLink) {
-              const g = classifyGame(gameLink.getAttribute('href'), gameLink.innerText);
-              result.detectedGame = g;
-              result.isTargetGame = matchesMode(g, targetMode);
+            // 7) Verify streamer is playing matching Tarkov game (ignore Stream Together / guest-star links!)
+            const gameLinks = Array.from(document.querySelectorAll('a[data-a-target="stream-game-link"]'))
+              .filter((a) => {
+                const href = (a.getAttribute('href') || '').toLowerCase();
+                return href.includes('/directory/category/') || href.includes('/directory/game/');
+              });
+            if (gameLinks.length > 0) {
+              let matched = false;
+              let bestGame = 'other';
+              for (const a of gameLinks) {
+                const g = classifyGame(a.getAttribute('href'), a.textContent || a.innerText);
+                if (bestGame === 'other' && g !== 'other') bestGame = g;
+                if (matchesMode(g, targetMode)) {
+                  matched = true;
+                  bestGame = g;
+                  break;
+                }
+              }
+              result.detectedGame = bestGame;
+              result.isTargetGame = matched;
             }
 
             // 8) Inspect video element, enforce mute & 160p quality
