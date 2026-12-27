@@ -1,0 +1,665 @@
+package com.tarkovdrops.auto.webview
+
+/**
+ * Ultra-lightweight JavaScript automation payloads for Twitch Desktop WebView.
+ * Supports Escape from Tarkov (EFT), Escape from Tarkov: Arena, or Both simultaneously.
+ */
+object TwitchScripts {
+
+    private const val CLASSIFY_GAME_FN = """
+        const classifyGame = (href, text) => {
+          const h = (href || '').toLowerCase();
+          const t = (text || '').toLowerCase();
+          if (h.includes('escape-from-tarkov-arena') ||
+              /tarkov\s*[:\-]?\s*arena|타르코프\s*[:\-]?\s*아레나/.test(t)) {
+            return 'arena';
+          }
+          if (h.includes('escape-from-tarkov') ||
+              /escape\s*from\s*tarkov|이스케이프\s*프롬\s*타르코프|\btarkov\b/.test(t)) {
+            return 'eft';
+          }
+          return 'other';
+        };
+        const matchesMode = (gameKey, mode) => {
+          if (mode === 'both') return gameKey === 'eft' || gameKey === 'arena';
+          return gameKey === mode;
+        };
+    """
+
+    /**
+     * Pre-seeds Twitch localStorage for 160p, muted, collapsed chat/sidebar,
+     * drops irc-ws.chat.twitch.tv WebSocket completely (0 chat packets/CPU),
+     * throttles stealth requestAnimationFrame to 2fps (30x fewer JS ticks),
+     * disables CSS animations/panels, and installs an event-driven mute lock.
+     */
+    fun enforceUltraLightJs(stealthThrottleRaf: Boolean): String = """
+        (function() {
+          // 1) Drop Chat IRC WebSocket (irc-ws.chat.twitch.tv) while keeping Hermes/PubSub Drops WS alive
+          try {
+            if (!window.__tarkovWsGuardInstalled && typeof window.WebSocket === 'function') {
+              window.__tarkovWsGuardInstalled = true;
+              const NativeWS = window.WebSocket;
+              const PatchedWS = function(url, protocols) {
+                const u = String(url || '');
+                if (u.includes('irc-ws.chat.twitch.tv')) {
+                  window.__tarkovBlockedChatWs = (window.__tarkovBlockedChatWs || 0) + 1;
+                  return {
+                    url: u,
+                    readyState: 3,
+                    bufferedAmount: 0,
+                    protocol: '',
+                    extensions: '',
+                    binaryType: 'blob',
+                    send: function() {},
+                    close: function() {},
+                    addEventListener: function() {},
+                    removeEventListener: function() {},
+                    dispatchEvent: function() { return false; }
+                  };
+                }
+                return protocols !== undefined ? new NativeWS(url, protocols) : new NativeWS(url);
+              };
+              PatchedWS.prototype = NativeWS.prototype;
+              PatchedWS.CONNECTING = NativeWS.CONNECTING;
+              PatchedWS.OPEN = NativeWS.OPEN;
+              PatchedWS.CLOSING = NativeWS.CLOSING;
+              PatchedWS.CLOSED = NativeWS.CLOSED;
+              window.WebSocket = PatchedWS;
+            }
+          } catch (e) {}
+
+          // 2) Throttle requestAnimationFrame from 60fps -> 5fps in stealth mode (12x fewer JS ticks, safe for IVS player watchdogs)
+          try {
+            window.__tarkovStealthRaf = $stealthThrottleRaf;
+            if (!window.__tarkovRafPatched && typeof window.requestAnimationFrame === 'function') {
+              window.__tarkovRafPatched = true;
+              const nativeRaf = window.requestAnimationFrame.bind(window);
+              const nativeCancel = window.cancelAnimationFrame.bind(window);
+              window.requestAnimationFrame = function(cb) {
+                if (window.__tarkovStealthRaf) {
+                  return setTimeout(() => {
+                    try { cb(performance.now()); } catch (e) {}
+                  }, 200);
+                }
+                return nativeRaf(cb);
+              };
+              window.cancelAnimationFrame = function(id) {
+                clearTimeout(id);
+                try { nativeCancel(id); } catch (e) {}
+              };
+            }
+          } catch (e) {}
+
+          try {
+            const nowTs = String(Date.now());
+            localStorage.setItem('video-quality', JSON.stringify({ default: '160p30' }));
+            localStorage.setItem('s-qs-ts', nowTs);
+            localStorage.setItem('video-muted', JSON.stringify({ default: true }));
+            localStorage.setItem('volume', '0');
+            localStorage.setItem('mature', 'true');
+            localStorage.setItem('lowLatencyModeEnabled', 'false');
+          } catch (e) {}
+
+          try {
+            if (!document.getElementById('tarkov-perf-css')) {
+              const style = document.createElement('style');
+              style.id = 'tarkov-perf-css';
+              style.textContent = [
+                '*, *::before, *::after { animation: none !important; transition: none !important; backdrop-filter: none !important; box-shadow: none !important; }',
+                '[data-a-target="channel-panels"], .channel-panels, .extensions-dock__layout, .extension-container, .channel-info-content, .home-carousel-info, [data-a-target="community-highlight-stack__card-box"] { display: none !important; }'
+              ].join('\n');
+              (document.head || document.documentElement).appendChild(style);
+            }
+          } catch (e) {}
+
+          // Event-driven mute lock (zero setInterval CPU wakeups)
+          try {
+            const lockMedia = (m) => {
+              if (!m || m.__tarkovMutedBound) return;
+              m.__tarkovMutedBound = true;
+              const enforce = () => {
+                try {
+                  if (!m.muted) m.muted = true;
+                  if (m.volume !== 0) m.volume = 0;
+                } catch (e) {}
+              };
+              enforce();
+              m.addEventListener('volumechange', enforce, { passive: true });
+              m.addEventListener('play', enforce, { passive: true });
+              m.addEventListener('loadedmetadata', enforce, { passive: true });
+            };
+
+            document.querySelectorAll('video, audio').forEach(lockMedia);
+
+            if (!window.__tarkovMediaObserver && document.documentElement) {
+              const obs = new MutationObserver((muts) => {
+                for (const mut of muts) {
+                  for (const node of mut.addedNodes) {
+                    if (node.nodeType !== 1) continue;
+                    if (node.tagName === 'VIDEO' || node.tagName === 'AUDIO') {
+                      lockMedia(node);
+                    } else if (node.querySelectorAll) {
+                      const medias = node.querySelectorAll('video, audio');
+                      if (medias.length) medias.forEach(lockMedia);
+                    }
+                  }
+                }
+              });
+              obs.observe(document.documentElement, { childList: true, subtree: true });
+              window.__tarkovMediaObserver = obs;
+            }
+          } catch (e) {}
+
+          // Collapse Chat & Left Nav natively (ONLY when currently expanded — never re-open!)
+          try {
+            const chatCollapseBtn = document.querySelector('button[data-a-target="right-column__toggle-collapse-btn"]');
+            if (chatCollapseBtn) {
+              const aria = (chatCollapseBtn.getAttribute('aria-label') || '').toLowerCase();
+              const shouldCollapse = /collapse|접기|숨기기/.test(aria) && !/expand|펼치기|열기/.test(aria);
+              if (shouldCollapse) chatCollapseBtn.click();
+            }
+            const navCollapseBtn = document.querySelector('button[data-a-target="side-nav-arrow"]');
+            if (navCollapseBtn) {
+              const aria = (navCollapseBtn.getAttribute('aria-label') || '').toLowerCase();
+              const shouldCollapseNav = /collapse|접기/.test(aria) && !/expand|펼치기/.test(aria);
+              if (shouldCollapseNav) navCollapseBtn.click();
+            }
+          } catch (e) {}
+
+          return 'ok';
+        })();
+    """.trimIndent()
+
+    /**
+     * Inspects live stream health, checks whether streamer is playing the target game
+     * ('eft', 'arena', or 'both'), keeps chat collapsed, and enforces 160p quality.
+     */
+    fun checkStreamHealthJs(targetMode: String): String = """
+        (function() {
+          const targetMode = '$targetMode';
+          $CLASSIFY_GAME_FN
+          const result = {
+            url: location.href,
+            loggedOut: false,
+            offline: false,
+            isTargetGame: true,
+            detectedGame: 'unknown',
+            hasVideo: false,
+            paused: true,
+            muted: true,
+            readyState: 0,
+            currentTime: 0,
+            videoHeight: 0,
+            chatCollapsed: true,
+            qualityDowngradeTriggered: false,
+            playerError: ''
+          };
+
+          try {
+            const bodyText = (document.body && document.body.innerText) ? document.body.innerText : '';
+
+            // 1) Click mature content / content classification gate if present
+            const matureBtn = document.querySelector(
+              'button[data-a-target="player-overlay-mature-accept"], button[data-a-target="content-classification-gate-overlay-start-watching-button"]'
+            );
+            if (matureBtn && !matureBtn.disabled) {
+              matureBtn.click();
+            } else {
+              const buttons = Array.from(document.querySelectorAll('button'));
+              for (const b of buttons) {
+                const t = (b.innerText || '').trim();
+                if (/^(Start Watching|시청 시작|시청 계속하기)$/i.test(t) && !b.disabled) {
+                  b.click();
+                  break;
+                }
+              }
+            }
+
+            // 2) Dismiss cookie consent banner
+            const consentBtn = document.querySelector('button[data-a-target="consent-banner-accept"]');
+            if (consentBtn) consentBtn.click();
+
+            // 3) Keep chat collapsed (check aria-label so we never accidentally re-expand it)
+            const collapseBtn = document.querySelector('button[data-a-target="right-column__toggle-collapse-btn"]');
+            if (collapseBtn) {
+              const aria = (collapseBtn.getAttribute('aria-label') || '').toLowerCase();
+              const isStillExpanded = /collapse|접기|숨기기/.test(aria) && !/expand|펼치기|열기/.test(aria);
+              if (isStillExpanded) {
+                collapseBtn.click();
+                result.chatCollapsed = false;
+              } else {
+                result.chatCollapsed = true;
+              }
+            } else {
+              result.chatCollapsed = !Boolean(document.querySelector('[data-a-target="chat-scroller"]'));
+            }
+
+            // 4) Check login state
+            if (location.pathname.startsWith('/login') ||
+                document.querySelector('button[data-a-target="login-button"]')) {
+              result.loggedOut = true;
+            }
+
+            // 5) Check player error overlay
+            const errEl = document.querySelector('[data-a-target="player-overlay-content-gate"], .content-overlay-gate__content');
+            if (errEl) {
+              const et = (errEl.innerText || '').trim();
+              if (/#[1-5]\d{3}|network error|네트워크 오류|오류가 발생/i.test(et)) {
+                result.playerError = et.slice(0, 120);
+              }
+            }
+
+            // 6) Check live/offline indicators
+            const offlineEl = document.querySelector('.channel-status-info--offline, [data-a-target="home-offline-carousel"]');
+            const liveBadge = document.querySelector('.live-indicator-container, [data-a-target="player-overlay-live-indicator"], .tw-channel-status-text-indicator');
+            if (offlineEl) {
+              result.offline = true;
+            } else if (!liveBadge && /오프라인|is offline|currently offline/i.test(bodyText.slice(0, 1500))) {
+              result.offline = true;
+            }
+
+            // 7) Verify streamer is playing matching Tarkov game (EFT vs Arena)
+            const gameLink = document.querySelector('a[data-a-target="stream-game-link"]');
+            if (gameLink) {
+              const g = classifyGame(gameLink.getAttribute('href'), gameLink.innerText);
+              result.detectedGame = g;
+              result.isTargetGame = matchesMode(g, targetMode);
+            }
+
+            // 8) Inspect video element, enforce mute & 160p quality
+            const video = document.querySelector('video');
+            if (video) {
+              result.hasVideo = true;
+              if (!video.muted) video.muted = true;
+              if (video.volume !== 0) video.volume = 0;
+
+              if (video.paused && !result.offline && !result.playerError) {
+                try {
+                  const p = video.play();
+                  if (p && typeof p.catch === 'function') p.catch(() => {});
+                } catch (e) {}
+              }
+              result.paused = Boolean(video.paused);
+              result.muted = Boolean(video.muted);
+              result.readyState = Number(video.readyState || 0);
+              result.currentTime = Number(video.currentTime || 0);
+              result.videoHeight = Number(video.videoHeight || 0);
+
+              if (result.videoHeight > 240 && !window.__tarkovQualityAttempted) {
+                window.__tarkovQualityAttempted = true;
+                try {
+                  localStorage.setItem('video-quality', JSON.stringify({ default: '160p30' }));
+                  localStorage.setItem('s-qs-ts', String(Date.now()));
+                  const settingsBtn = document.querySelector('button[data-a-target="player-settings-button"]');
+                  if (settingsBtn) {
+                    settingsBtn.click();
+                    setTimeout(() => {
+                      const qItem = document.querySelector('button[data-a-target="player-settings-menu-item-quality"]');
+                      if (qItem) {
+                        qItem.click();
+                        setTimeout(() => {
+                          const options = Array.from(document.querySelectorAll('[data-a-target="player-settings-menu"] [role="menuitemradio"], [data-a-target="player-settings-menu"] input[type="radio"]'));
+                          const target = options.find((el) => /160p/i.test((el.innerText || el.parentElement?.innerText || ''))) || options[options.length - 1];
+                          if (target) target.click();
+                          setTimeout(() => {
+                            const s2 = document.querySelector('button[data-a-target="player-settings-button"]');
+                            if (s2 && s2.getAttribute('aria-expanded') === 'true') s2.click();
+                          }, 200);
+                        }, 300);
+                      }
+                    }, 300);
+                    result.qualityDowngradeTriggered = true;
+                  }
+                } catch (e) {}
+              }
+            }
+          } catch (e) {
+            result.playerError = String(e);
+          }
+
+          return JSON.stringify(result);
+        })();
+    """.trimIndent()
+
+    /**
+     * Extracts live Drops-enabled channel logins from either EFT or EFT: Arena directory DOM.
+     */
+    val EXTRACT_CHANNELS_JS: String = """
+        (function() {
+          const channels = [];
+          const seen = new Set();
+          const reserved = new Set([
+            'directory', 'downloads', 'jobs', 'turbo', 'p', 'settings',
+            'drops', 'inventory', 'subscriptions', 'wallet', 'login',
+            'signup', 'search', 'videos', 'following', 'prime', 'bits'
+          ]);
+
+          try {
+            const cards = Array.from(document.querySelectorAll('article, [data-target="directory-first-item"], .tw-tower > div'));
+            const dropTagged = [];
+            const fallback = [];
+
+            const extractSlugFromAnchor = (a) => {
+              const href = a.getAttribute('href') || '';
+              const m = href.match(/^\/([a-zA-Z0-9_]{2,30})(?:\/)?(?:\?.*)?$/);
+              if (!m) return null;
+              const slug = m[1].toLowerCase();
+              if (reserved.has(slug)) return null;
+              return slug;
+            };
+
+            for (const card of cards) {
+              const link = card.querySelector('a[data-a-target="preview-card-channel-link"], a[data-a-target="preview-card-image-link"], a[href^="/"]');
+              if (!link) continue;
+              const slug = extractSlugFromAnchor(link);
+              if (!slug || seen.has(slug)) continue;
+              seen.add(slug);
+              const cardText = (card.innerText || '').toLowerCase();
+              if (cardText.includes('drops') || cardText.includes('드롭스')) {
+                dropTagged.push(slug);
+              } else {
+                fallback.push(slug);
+              }
+            }
+
+            if (dropTagged.length === 0 && fallback.length === 0) {
+              const links = Array.from(document.querySelectorAll('a[data-a-target="preview-card-channel-link"], a[data-a-target="preview-card-image-link"]'));
+              for (const link of links) {
+                const slug = extractSlugFromAnchor(link);
+                if (slug && !seen.has(slug)) {
+                  seen.add(slug);
+                  fallback.push(slug);
+                }
+              }
+            }
+
+            const combined = dropTagged.length > 0 ? dropTagged.concat(fallback) : fallback;
+            for (const s of combined.slice(0, 20)) {
+              channels.push(s);
+            }
+          } catch (e) {}
+
+          return JSON.stringify({ url: location.href, channels });
+        })();
+    """.trimIndent()
+
+    /**
+     * Scans https://www.twitch.tv/drops/inventory for EFT / Arena campaigns matching targetMode,
+     * claims ready drops, and reports which game(s) still have in-progress drops.
+     */
+    fun scanAndClaimInventoryJs(targetMode: String, autoClaim: Boolean): String = """
+        (function() {
+          const targetMode = '$targetMode';
+          const autoClaim = $autoClaim;
+          $CLASSIFY_GAME_FN
+          const out = {
+            url: location.href,
+            loggedOut: false,
+            targetFound: false,
+            eftInProgress: false,
+            arenaInProgress: false,
+            needsAccountLink: false,
+            claimedCount: 0,
+            readyToClaimCount: 0,
+            maxProgressPct: -1,
+            claimedNames: [],
+            progressSummaries: []
+          };
+
+          try {
+            const main = document.querySelector('main') || document.body;
+            const mainText = (main && main.innerText) ? main.innerText : '';
+            if (location.pathname.startsWith('/login') ||
+                document.querySelector('button[data-a-target="login-button"]') ||
+                /로그인해야 합니다|log in to view|you must be logged in/i.test(mainText)) {
+              out.loggedOut = true;
+              return JSON.stringify(out);
+            }
+
+            const isClaimBtnText = (txt) => /^(claim\s*now|claim|지금\s*받기|드롭스\s*받기|받기)$/i.test((txt || '').trim());
+            const matchedNodes = new Map(); // element -> gameKey ('eft' | 'arena')
+
+            const categoryLinks = Array.from(main.querySelectorAll('a[href*="/directory/category/"]'));
+            for (const a of categoryLinks) {
+              const gKey = classifyGame(a.getAttribute('href'), a.innerText);
+              if (!matchesMode(gKey, targetMode)) continue;
+
+              let node = a;
+              for (let i = 0; i < 8 && node && node.parentElement; i++) {
+                node = node.parentElement;
+                const btns = node.querySelectorAll('button');
+                const bars = node.querySelectorAll('[role="progressbar"]');
+                if (btns.length > 0 || bars.length > 0) {
+                  const otherGames = node.querySelectorAll('a[href*="/directory/category/"]');
+                  const uniqueGames = new Set(Array.from(otherGames).map(x => x.getAttribute('href')));
+                  if (uniqueGames.size <= 1) {
+                    matchedNodes.set(node, gKey);
+                  }
+                }
+              }
+            }
+
+            if (matchedNodes.size === 0) {
+              const sections = Array.from(main.querySelectorAll('.inventory-campaign-section, [data-test-selector*="Campaign"], section, main > div > div > div'));
+              for (const sec of sections) {
+                const txt = sec.innerText || '';
+                if (txt.length >= 6000) continue;
+                const gKey = classifyGame('', txt);
+                if (!matchesMode(gKey, targetMode)) continue;
+                const otherGames = sec.querySelectorAll('a[href*="/directory/category/"]');
+                const uniqueGames = new Set(Array.from(otherGames).map(x => x.getAttribute('href')));
+                if (uniqueGames.size <= 1) {
+                  matchedNodes.set(sec, gKey);
+                }
+              }
+            }
+
+            const entries = Array.from(matchedNodes.entries()).filter(([c], idx, arr) =>
+              !arr.some(([other], j) => j !== idx && other.contains(c) && other !== c)
+            );
+
+            if (entries.length > 0) {
+              out.targetFound = true;
+            }
+
+            for (const [container, gKey] of entries) {
+              const gameTag = gKey === 'arena' ? '[아레나]' : '[본편]';
+              const cText = container.innerText || '';
+
+              if (/연결|connect/i.test(cText) && /계정|account|게임\s*계정/i.test(cText)) {
+                const connectEl = Array.from(container.querySelectorAll('a, button')).find(el =>
+                  /^(연결|연동|connect)$/i.test((el.innerText || '').trim())
+                );
+                if (connectEl) out.needsAccountLink = true;
+              }
+
+              const buttons = Array.from(container.querySelectorAll('button'));
+              for (const btn of buttons) {
+                const label = (btn.innerText || btn.getAttribute('aria-label') || '').trim();
+                if (!btn.disabled && isClaimBtnText(label)) {
+                  const card = btn.closest('div') || container;
+                  const rewardHint = (card.innerText || '').replace(/\s+/g, ' ').slice(0, 50);
+                  if (autoClaim) {
+                    btn.click();
+                    out.claimedCount += 1;
+                    out.claimedNames.push(gameTag + ' ' + (rewardHint || 'Tarkov Drop'));
+                  } else {
+                    out.readyToClaimCount += 1;
+                  }
+                }
+              }
+
+              let hasIncomplete = false;
+              const bars = Array.from(container.querySelectorAll('[role="progressbar"]'));
+              for (const bar of bars) {
+                const now = bar.getAttribute('aria-valuenow');
+                if (now !== null && now !== '') {
+                  const pct = parseInt(now, 10);
+                  if (!isNaN(pct) && pct < 100) {
+                    hasIncomplete = true;
+                    if (pct > out.maxProgressPct) out.maxProgressPct = pct;
+                  }
+                  const parentTxt = (bar.parentElement && bar.parentElement.parentElement)
+                    ? bar.parentElement.parentElement.innerText.replace(/\s+/g, ' ').trim()
+                    : '';
+                  out.progressSummaries.push(gameTag + ' ' + (parentTxt.slice(0, 62) || (now + '%')));
+                }
+              }
+
+              if (bars.length === 0) {
+                const pctMatches = cText.match(/\d{1,3}%/g);
+                if (pctMatches && pctMatches.length > 0) {
+                  for (const m of pctMatches) {
+                    const pct = parseInt(m, 10);
+                    if (!isNaN(pct) && pct < 100) {
+                      hasIncomplete = true;
+                      if (pct > out.maxProgressPct) out.maxProgressPct = pct;
+                    }
+                  }
+                  out.progressSummaries.push(gameTag + ' 진행률 ' + pctMatches.slice(0, 3).join(' / '));
+                }
+              }
+
+              if (hasIncomplete) {
+                if (gKey === 'arena') out.arenaInProgress = true;
+                if (gKey === 'eft') out.eftInProgress = true;
+              }
+            }
+          } catch (e) {
+            out.progressSummaries.push('파싱 오류: ' + String(e));
+          }
+
+          return JSON.stringify(out);
+        })();
+    """.trimIndent()
+
+    /**
+     * Scans https://www.twitch.tv/drops/campaigns to detect whether Escape from Tarkov
+     * and/or Escape from Tarkov: Arena official Drops campaigns are active.
+     */
+    fun checkTarkovCampaignJs(targetMode: String): String = """
+        (function() {
+          const targetMode = '$targetMode';
+          $CLASSIFY_GAME_FN
+          const out = {
+            url: location.href,
+            loggedOut: false,
+            active: false,
+            eftActive: false,
+            arenaActive: false,
+            eftTitle: '',
+            arenaTitle: '',
+            totalCampaigns: 0
+          };
+
+          try {
+            const main = document.querySelector('main') || document.body;
+            const mainText = (main && main.innerText) ? main.innerText : '';
+
+            if (location.pathname.startsWith('/login') ||
+                document.querySelector('button[data-a-target="login-button"]') ||
+                /로그인해야 합니다|log in to view|you must be logged in/i.test(mainText)) {
+              out.loggedOut = true;
+              return JSON.stringify(out);
+            }
+
+            const accordions = Array.from(main.querySelectorAll('button[aria-expanded], .accordion-header, [data-test-selector*="DropsCampaign"]'));
+            out.totalCampaigns = accordions.length;
+
+            const inspectText = (txt) => {
+              const g = classifyGame('', txt);
+              if (g === 'arena' && !out.arenaActive) {
+                out.arenaActive = true;
+                out.arenaTitle = txt.slice(0, 110);
+              } else if (g === 'eft' && !out.eftActive) {
+                out.eftActive = true;
+                out.eftTitle = txt.slice(0, 110);
+              }
+            };
+
+            for (const el of accordions) {
+              const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
+              if (txt) inspectText(txt);
+            }
+
+            if (!out.eftActive && !out.arenaActive) {
+              const candidates = Array.from(main.querySelectorAll('h3, h4, h5, p, a, button'));
+              for (const el of candidates) {
+                const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
+                if (txt.length >= 6 && txt.length <= 140) inspectText(txt);
+              }
+            }
+
+            if (targetMode === 'eft') {
+              out.active = out.eftActive;
+            } else if (targetMode === 'arena') {
+              out.active = out.arenaActive;
+            } else {
+              out.active = out.eftActive || out.arenaActive;
+            }
+          } catch (e) {}
+
+          return JSON.stringify(out);
+        })();
+    """.trimIndent()
+
+    /**
+     * Scans https://www.twitch.tv/settings/connections to verify whether
+     * Escape from Tarkov / Battlestate Games is linked to this Twitch account.
+     */
+    val CHECK_BSG_CONNECTION_JS: String = """
+        (function() {
+          const out = {
+            url: location.href,
+            loggedOut: false,
+            pageLoaded: false,
+            linked: false,
+            matchedLabel: ''
+          };
+
+          try {
+            const main = document.querySelector('main') || document.body;
+            const mainText = (main && main.innerText) ? main.innerText : '';
+
+            if (location.pathname.startsWith('/login') ||
+                document.querySelector('button[data-a-target="login-button"]') ||
+                /로그인해야 합니다|log in to view|you must be logged in/i.test(mainText)) {
+              out.loggedOut = true;
+              return JSON.stringify(out);
+            }
+
+            // Confirm the connections settings page finished rendering
+            const buttons = Array.from(main.querySelectorAll('button'));
+            const hasConnText = /other connections|기타 연결|연결 해제|disconnect|recommended connections|추천 연결/i.test(mainText);
+            if (hasConnText && buttons.length >= 2) {
+              out.pageLoaded = true;
+            }
+
+            const isBsgText = (txt) => /escape\s*from\s*tarkov|battlestate\s*games|이스케이프\s*프롬\s*타르코프|\btarkov\b/i.test(txt || '');
+            const isDisconnectBtn = (txt) => /disconnect|연결\s*해제|해제/i.test((txt || '').trim());
+
+            // Check each Disconnect/연결 해제 button's surrounding row for Tarkov / Battlestate Games
+            for (const btn of buttons) {
+              const bText = (btn.innerText || btn.getAttribute('aria-label') || '').trim();
+              if (!isDisconnectBtn(bText)) continue;
+              let row = btn;
+              for (let i = 0; i < 6 && row && row.parentElement; i++) {
+                row = row.parentElement;
+                const rText = (row.innerText || '').replace(/\s+/g, ' ').trim();
+                if (rText.length > 8 && rText.length < 400 && isBsgText(rText)) {
+                  out.linked = true;
+                  out.pageLoaded = true;
+                  const titleEl = row.querySelector('h4, h5, h3, strong, p');
+                  const candidate = titleEl ? (titleEl.innerText || '').trim() : '';
+                  out.matchedLabel = isBsgText(candidate) ? candidate.slice(0, 60) : 'Escape from Tarkov (BSG)';
+                  break;
+                }
+              }
+              if (out.linked) break;
+            }
+          } catch (e) {}
+
+          return JSON.stringify(out);
+        })();
+    """.trimIndent()
+}

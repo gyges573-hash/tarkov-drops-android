@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">타르코프 드롭스</string>
+    <string name="login_title">트위치 로그인</string>
+    <string name="subtitle">EFT 본편 · 아레나 백그라운드 자동 적립</string>
+</resources>
