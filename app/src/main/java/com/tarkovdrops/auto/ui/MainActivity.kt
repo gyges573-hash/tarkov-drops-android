@@ -295,6 +295,22 @@ class MainActivity : AppCompatActivity() {
             DropsStateRepository.clearLogs()
         }
 
+        binding.tvClaimedCount.setOnClickListener {
+            MaterialAlertDialogBuilder(this)
+                .setTitle("누적 수령 횟수 초기화")
+                .setMessage("현재 표시된 누적 수령 횟수(${prefs.totalClaimedCount}개)를 0개로 초기화할까요?\n(실제 트위치/인게임 드롭스에는 영향이 없습니다.)")
+                .setPositiveButton("초기화") { _, _ ->
+                    prefs.resetClaimedCount()
+                    DropsStateRepository.update { it.copy(claimedCount = 0) }
+                    if (DropsStateRepository.state.value.isRunning) {
+                        sendServiceAction(DropsForegroundService.ACTION_REFRESH_NOTIFICATION)
+                    }
+                    Toast.makeText(this, "수령 횟수를 초기화했습니다.", Toast.LENGTH_SHORT).show()
+                }
+                .setNegativeButton("취소", null)
+                .show()
+        }
+
         binding.btnCheckUpdate.setOnClickListener {
             checkForUpdates(manual = true)
         }

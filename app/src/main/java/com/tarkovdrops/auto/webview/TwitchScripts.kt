@@ -477,8 +477,67 @@ object TwitchScripts {
     """.trimIndent()
 
     /**
+     * Passive observer for Twitch's DropsPage_ClaimDropRewards GQL mutation on /drops/inventory.
+     * Does not alter requests or responses; records claim HTTP/GQL status for verification.
+     */
+    val INSTALL_INVENTORY_CLAIM_OBSERVER_JS: String = """
+        (function() {
+          try {
+            if (window.__tarkovClaimObserverInstalled) return 'ok';
+            window.__tarkovClaimObserverInstalled = true;
+            window.__tarkovClaimGql = { attempted: 0, succeeded: 0, lastStatus: '', lastError: '' };
+            const origFetch = window.fetch;
+            if (typeof origFetch === 'function') {
+              window.fetch = function(input, init) {
+                const url = (typeof input === 'string') ? input : ((input && input.url) || '');
+                let bodyStr = '';
+                try {
+                  if (init && typeof init.body === 'string') bodyStr = init.body;
+                } catch (e) {}
+                const isClaimReq = url.indexOf('gql.twitch.tv') !== -1 && /ClaimDropReward/i.test(bodyStr);
+                const promise = origFetch.apply(this, arguments);
+                if (isClaimReq) {
+                  window.__tarkovClaimGql.attempted += 1;
+                  promise.then(function(res) {
+                    try {
+                      const clone = res.clone();
+                      clone.text().then(function(txt) {
+                        try {
+                          const parsed = JSON.parse(txt);
+                          const items = Array.isArray(parsed) ? parsed : [parsed];
+                          for (const item of items) {
+                            const claim = item && item.data && item.data.claimDropRewards;
+                            if (claim && claim.status) {
+                              window.__tarkovClaimGql.lastStatus = String(claim.status);
+                              if (/ELIGIBLE_FOR_ALL|ALREADY_CLAIMED/i.test(claim.status)) {
+                                window.__tarkovClaimGql.succeeded += 1;
+                              } else {
+                                window.__tarkovClaimGql.lastError = String(claim.status);
+                              }
+                            } else if (item && item.errors && item.errors.length > 0) {
+                              window.__tarkovClaimGql.lastError = String(item.errors[0].message || 'gql_error').slice(0, 80);
+                            }
+                          }
+                        } catch (e) {
+                          window.__tarkovClaimGql.lastError = 'http_' + res.status;
+                        }
+                      }).catch(function() {});
+                    } catch (e) {}
+                  }).catch(function(err) {
+                    window.__tarkovClaimGql.lastError = String(err || 'fetch_err').slice(0, 80);
+                  });
+                }
+                return promise;
+              };
+            }
+          } catch (e) {}
+          return 'ok';
+        })();
+    """.trimIndent()
+
+    /**
      * Scans https://www.twitch.tv/drops/inventory for EFT / Arena campaigns matching targetMode,
-     * claims ready drops, and reports which game(s) still have in-progress drops.
+     * claims ready drops with real pointer+mouse click dispatch, and reports in-progress status.
      */
     fun scanAndClaimInventoryJs(targetMode: String, autoClaim: Boolean): String = """
         (function() {
@@ -509,7 +568,69 @@ object TwitchScripts {
               return JSON.stringify(out);
             }
 
-            const isClaimBtnText = (txt) => /^(claim\s*now|claim|지금\s*받기|드롭스\s*받기|받기)$/i.test((txt || '').trim());
+            const normText = (s) => (s || '').replace(/\s+/g, ' ').trim();
+            const isExcludedBtnText = (txt) => /(연결|연동|해제|connect|disconnect|구독|subscrib|prime|프라임|선물|gift|bits|비트|터보|turbo|자세히|learn\s*more|정보|info|이동|go\s*to|참여|participat|닫기|close|취소|cancel)/i.test(txt);
+            const isClaimBtnText = (txt) => /^(claim\s*now|claim\s*drop|claim\s*reward|지금\s*받기|드롭\s*받기|드롭스\s*받기|보상\s*받기|지금\s*수령|드롭\s*수령)$/i.test(txt);
+            const isClaimButton = (btn) => {
+              if (!btn) return false;
+              const label = normText(btn.innerText || btn.textContent || btn.getAttribute('aria-label') || '');
+              if (isExcludedBtnText(label)) return false;
+              if (isClaimBtnText(label)) return true;
+              const selfDts = btn.getAttribute('data-test-selector') || '';
+              const parentDtsEl = btn.closest ? btn.closest('[data-test-selector*="claim" i]') : null;
+              const dts = selfDts + ' ' + (parentDtsEl ? (parentDtsEl.getAttribute('data-test-selector') || '') : '');
+              if (/claim/i.test(dts) && /(claim|받기|수령)/i.test(label)) return true;
+              return false;
+            };
+            const isButtonClickable = (btn) => {
+              if (!btn || btn.disabled) return false;
+              if (btn.getAttribute('aria-disabled') === 'true') return false;
+              const style = window.getComputedStyle ? window.getComputedStyle(btn) : null;
+              if (style && (style.display === 'none' || style.visibility === 'hidden' || style.pointerEvents === 'none')) return false;
+              return true;
+            };
+            const isExcludedAncestor = (el) => {
+              if (!el || !el.tagName) return true;
+              const tag = el.tagName.toUpperCase();
+              if (tag === 'MAIN' || tag === 'BODY' || tag === 'HTML' || tag === 'HEADER' || tag === 'NAV') return true;
+              if (el.getAttribute && el.getAttribute('role') === 'navigation') return true;
+              const t = el.innerText || '';
+              if (t.length > 12000) return true;
+              if (/(진행\s*중|in\s*progress)/i.test(t) && /(수령함|획득한\s*보상|claimed)/i.test(t) && t.length > 2500) return true;
+              return false;
+            };
+            const dispatchRealClick = (btn) => {
+              try { btn.scrollIntoView({ block: 'center', inline: 'center' }); } catch (e) {}
+              try { btn.focus(); } catch (e) {}
+              let cx = 20, cy = 20;
+              try {
+                const r = btn.getBoundingClientRect();
+                if (r && r.width > 0 && r.height > 0) {
+                  cx = r.left + r.width / 2;
+                  cy = r.top + r.height / 2;
+                }
+              } catch (e) {}
+              const opts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+              try { if (typeof PointerEvent !== 'undefined') btn.dispatchEvent(new PointerEvent('pointerdown', opts)); } catch (e) {}
+              try { btn.dispatchEvent(new MouseEvent('mousedown', opts)); } catch (e) {}
+              try { if (typeof PointerEvent !== 'undefined') btn.dispatchEvent(new PointerEvent('pointerup', opts)); } catch (e) {}
+              try { btn.dispatchEvent(new MouseEvent('mouseup', opts)); } catch (e) {}
+              btn.click();
+            };
+            const extractRewardHint = (btn, label, limitContainer) => {
+              let cur = btn.parentElement;
+              for (let i = 0; i < 6 && cur && cur !== limitContainer; i++) {
+                const siblingClaims = Array.from(cur.querySelectorAll('button')).filter(b => isClaimButton(b)).length;
+                if (siblingClaims > 1) break;
+                const t = normText((cur.innerText || '').replace(label, ''));
+                if (t.length >= 2 && t.length <= 220) {
+                  return t.slice(0, 60);
+                }
+                cur = cur.parentElement;
+              }
+              return '';
+            };
+
             const matchedNodes = new Map(); // element -> gameKey ('eft' | 'arena')
 
             const categoryLinks = Array.from(main.querySelectorAll('a[href*="/directory/category/"]'));
@@ -518,23 +639,38 @@ object TwitchScripts {
               if (!matchesMode(gKey, targetMode)) continue;
 
               let node = a;
-              for (let i = 0; i < 8 && node && node.parentElement; i++) {
+              let bestNode = null;
+              let bestMetric = 0;
+              let fallbackNode = null;
+
+              for (let i = 0; i < 10 && node && node.parentElement; i++) {
                 node = node.parentElement;
-                const btns = node.querySelectorAll('button');
-                const bars = node.querySelectorAll('[role="progressbar"]');
-                if (btns.length > 0 || bars.length > 0) {
-                  const otherGames = node.querySelectorAll('a[href*="/directory/category/"]');
-                  const uniqueGames = new Set(Array.from(otherGames).map(x => x.getAttribute('href')));
-                  if (uniqueGames.size <= 1) {
-                    matchedNodes.set(node, gKey);
-                  }
+                if (isExcludedAncestor(node)) break;
+                const otherGames = node.querySelectorAll('a[href*="/directory/category/"]');
+                const uniqueGames = new Set(Array.from(otherGames).map(x => x.getAttribute('href')));
+                if (uniqueGames.size > 1) break;
+
+                const claimCount = Array.from(node.querySelectorAll('button')).filter(b => isClaimButton(b)).length;
+                const barCount = node.querySelectorAll('[role="progressbar"]').length;
+                const metric = claimCount * 10 + barCount;
+                if (metric > bestMetric) {
+                  bestMetric = metric;
+                  bestNode = node;
+                } else if (!fallbackNode && (/\d{1,3}%/.test(node.innerText || '') || /campaign/i.test(node.className || ''))) {
+                  fallbackNode = node;
                 }
+              }
+
+              const chosen = bestNode || fallbackNode;
+              if (chosen) {
+                matchedNodes.set(chosen, gKey);
               }
             }
 
             if (matchedNodes.size === 0) {
-              const sections = Array.from(main.querySelectorAll('.inventory-campaign-section, [data-test-selector*="Campaign"], section, main > div > div > div'));
+              const sections = Array.from(main.querySelectorAll('.inventory-campaign-section, [data-test-selector*="Campaign"], section'));
               for (const sec of sections) {
+                if (isExcludedAncestor(sec)) continue;
                 const txt = sec.innerText || '';
                 if (txt.length >= 6000) continue;
                 const gKey = classifyGame('', txt);
@@ -555,27 +691,38 @@ object TwitchScripts {
               out.targetFound = true;
             }
 
+            window.__tarkovPendingClaims = window.__tarkovPendingClaims || [];
+            window.__tarkovDispatchRealClick = dispatchRealClick;
+
             for (const [container, gKey] of entries) {
               const gameTag = gKey === 'arena' ? '[아레나]' : '[본편]';
               const cText = container.innerText || '';
 
               if (/연결|connect/i.test(cText) && /계정|account|게임\s*계정/i.test(cText)) {
                 const connectEl = Array.from(container.querySelectorAll('a, button')).find(el =>
-                  /^(연결|연동|connect)$/i.test((el.innerText || '').trim())
+                  /^(연결|연동|connect)$/i.test(normText(el.innerText))
                 );
                 if (connectEl) out.needsAccountLink = true;
               }
 
               const buttons = Array.from(container.querySelectorAll('button'));
+              const handledBtns = new Set();
+              let claimIdx = 0;
               for (const btn of buttons) {
-                const label = (btn.innerText || btn.getAttribute('aria-label') || '').trim();
-                if (!btn.disabled && isClaimBtnText(label)) {
-                  const card = btn.closest('div') || container;
-                  const rewardHint = (card.innerText || '').replace(/\s+/g, ' ').slice(0, 50);
+                if (handledBtns.has(btn)) continue;
+                handledBtns.add(btn);
+                const label = normText(btn.innerText || btn.textContent || btn.getAttribute('aria-label') || '');
+                if (isButtonClickable(btn) && isClaimButton(btn)) {
+                  const rewardHint = extractRewardHint(btn, label, container);
+                  const fullLabel = gameTag + ' ' + (rewardHint || ('Tarkov Drop #' + (claimIdx + 1)));
+                  claimIdx += 1;
                   if (autoClaim) {
-                    btn.click();
+                    if (btn.dataset.tarkovClaimClicked === '1') continue;
+                    btn.dataset.tarkovClaimClicked = '1';
+                    dispatchRealClick(btn);
+                    window.__tarkovPendingClaims.push({ btn, name: fullLabel, label });
                     out.claimedCount += 1;
-                    out.claimedNames.push(gameTag + ' ' + (rewardHint || 'Tarkov Drop'));
+                    out.claimedNames.push(fullLabel);
                   } else {
                     out.readyToClaimCount += 1;
                   }
@@ -593,7 +740,7 @@ object TwitchScripts {
                     if (pct > out.maxProgressPct) out.maxProgressPct = pct;
                   }
                   const parentTxt = (bar.parentElement && bar.parentElement.parentElement)
-                    ? bar.parentElement.parentElement.innerText.replace(/\s+/g, ' ').trim()
+                    ? normText(bar.parentElement.parentElement.innerText)
                     : '';
                   out.progressSummaries.push(gameTag + ' ' + (parentTxt.slice(0, 62) || (now + '%')));
                 }
@@ -623,6 +770,68 @@ object TwitchScripts {
           }
 
           return JSON.stringify(out);
+        })();
+    """.trimIndent()
+
+    /**
+     * Verifies which pending Claim clicks actually succeeded (button removed/disabled in DOM
+     * or GQL DropsPage_ClaimDropRewards returned success). Keeps unresolved items for optional retry.
+     */
+    val VERIFY_CLAIMED_DROPS_JS: String = """
+        (function() {
+          const confirmed = [];
+          const remaining = [];
+          try {
+            const pending = Array.isArray(window.__tarkovPendingClaims) ? window.__tarkovPendingClaims : [];
+            const normText = (s) => (s || '').replace(/\s+/g, ' ').trim();
+            const isStillClaimText = (txt) => /^(claim\s*now|claim\s*drop|claim\s*reward|지금\s*받기|드롭\s*받기|드롭스\s*받기|보상\s*받기|지금\s*수령|드롭\s*수령)$/i.test(txt);
+            for (const item of pending) {
+              const btn = item.btn;
+              const curText = btn ? normText(btn.innerText || btn.textContent || '') : '';
+              const stillActive = btn &&
+                document.body.contains(btn) &&
+                !btn.disabled &&
+                btn.getAttribute('aria-disabled') !== 'true' &&
+                isStillClaimText(curText);
+              if (!stillActive) {
+                confirmed.push(item.name || 'Tarkov Drop');
+              } else {
+                remaining.push(item);
+              }
+            }
+            window.__tarkovPendingClaims = remaining;
+          } catch (e) {}
+          const gql = window.__tarkovClaimGql || { attempted: 0, succeeded: 0, lastStatus: '', lastError: '' };
+          return JSON.stringify({
+            confirmedCount: confirmed.length,
+            confirmedNames: confirmed,
+            remainingCount: remaining.length,
+            gqlAttempted: gql.attempted || 0,
+            gqlSucceeded: gql.succeeded || 0,
+            gqlStatus: gql.lastStatus || '',
+            gqlError: gql.lastError || ''
+          });
+        })();
+    """.trimIndent()
+
+    /**
+     * Retries clicking any still-active pending Claim buttons once Twitch's integrity script has settled.
+     */
+    val RETRY_PENDING_CLAIMS_JS: String = """
+        (function() {
+          let retried = 0;
+          try {
+            const pending = Array.isArray(window.__tarkovPendingClaims) ? window.__tarkovPendingClaims : [];
+            const clickFn = window.__tarkovDispatchRealClick || function(b) { b.click(); };
+            for (const item of pending) {
+              const btn = item.btn;
+              if (btn && document.body.contains(btn) && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
+                clickFn(btn);
+                retried += 1;
+              }
+            }
+          } catch (e) {}
+          return JSON.stringify({ retried });
         })();
     """.trimIndent()
 
