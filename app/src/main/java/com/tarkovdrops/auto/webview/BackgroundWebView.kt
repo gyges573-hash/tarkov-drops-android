@@ -15,7 +15,8 @@ import android.webkit.WebView
 class BackgroundWebView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null,
-    defStyleAttr: Int = 0
+    defStyleAttr: Int = 0,
+    private val useDesktopUserAgent: Boolean = true
 ) : WebView(context, attrs, defStyleAttr) {
 
     @Volatile
@@ -32,7 +33,9 @@ class BackgroundWebView @JvmOverloads constructor(
             domStorageEnabled = true
             databaseEnabled = true
             mediaPlaybackRequiresUserGesture = false
-            userAgentString = TwitchConfig.DESKTOP_USER_AGENT
+            if (useDesktopUserAgent) {
+                userAgentString = TwitchConfig.DESKTOP_USER_AGENT
+            }
             useWideViewPort = true
             loadWithOverviewMode = true
             javaScriptCanOpenWindowsAutomatically = false

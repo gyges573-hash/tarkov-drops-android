@@ -192,7 +192,8 @@ class MainActivity : AppCompatActivity() {
         binding.switchAutoClaim.isChecked = prefs.autoClaimDrops
         binding.switchAutoClaim.setOnCheckedChangeListener { _, isChecked ->
             prefs.autoClaimDrops = isChecked
-            DropsStateRepository.log(if (isChecked) "자동 수령 ON" else "자동 수령 OFF (수동 수령)")
+            DropsStateRepository.log(if (isChecked) "자동 수령 ON" else "자동 수령 OFF (선택 수령 모드)")
+            renderStatus(DropsStateRepository.state.value)
             if (DropsStateRepository.state.value.isRunning) {
                 sendServiceAction(DropsForegroundService.ACTION_REFRESH_NOTIFICATION)
             }
@@ -293,6 +294,14 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnClearLog.setOnClickListener {
             DropsStateRepository.clearLogs()
+        }
+
+        binding.tvReadyCount.setOnClickListener {
+            openSelectClaimDialog()
+        }
+
+        binding.btnSelectClaim.setOnClickListener {
+            openSelectClaimDialog()
         }
 
         binding.tvClaimedCount.setOnClickListener {
@@ -782,10 +791,31 @@ class MainActivity : AppCompatActivity() {
         binding.btnSwitchChannelNow.alpha = if (status.mode == ServiceMode.WATCHING) 1.0f else 0.45f
 
         binding.tvCurrentChannel.text = status.currentChannel
+        binding.tvReadyCount.text = "${status.readyToClaimCount}개"
+        binding.tvReadyCount.setTextColor(
+            ContextCompat.getColor(
+                this,
+                if (status.readyToClaimCount > 0) R.color.accent_gold else R.color.text_muted
+            )
+        )
         binding.tvClaimedCount.text = "${status.claimedCount}개"
         binding.tvDropProgress.text = status.dropProgressText
         binding.tvPlayerState.text = status.playerState
         binding.tvPerfStats.text = status.perfStatsText
+
+        binding.tvClaimModeHint.text = when {
+            status.readyToClaimCount > 0 ->
+                "달성 ${status.readyToClaimCount}개 대기 중 · 원하는 항목만 골라 수령 가능"
+            prefs.autoClaimDrops ->
+                "자동 수령 ON · 100% 달성 시 자동 수령"
+            else ->
+                "선택 수령 모드 · 100% 달성 시 목록에 모아두고 직접 선택"
+        }
+        binding.btnSelectClaim.text = if (status.readyToClaimCount > 0) {
+            "선택 수령 (${status.readyToClaimCount})"
+        } else {
+            "선택 수령"
+        }
 
         binding.tvLogHeader.text = "실행 로그 (${status.logs.size}건)"
         if (logsExpanded) {
@@ -796,6 +826,58 @@ class MainActivity : AppCompatActivity() {
             refreshLoginStatusUi()
             refreshBsgLinkUi()
         }
+    }
+
+    private fun openSelectClaimDialog() {
+        val status = DropsStateRepository.state.value
+        val items = status.readyDropNames
+        if (items.isEmpty()) {
+            if (status.isRunning) {
+                sendServiceAction(DropsForegroundService.ACTION_CHECK_INVENTORY)
+                Toast.makeText(this, "달성된 드롭스가 없어 인벤토리를 새로 확인합니다.", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "수령 가능한 달성 드롭스가 없습니다.", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+
+        val labels = items.toTypedArray()
+        val checked = BooleanArray(labels.size) { true }
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("달성한 드롭스 선택 수령 (${labels.size}개)")
+            .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
+                checked[which] = isChecked
+            }
+            .setPositiveButton("선택 항목 수령") { _, _ ->
+                val chosen = ArrayList<String>()
+                for (i in labels.indices) {
+                    if (checked[i]) chosen.add(labels[i])
+                }
+                if (chosen.isEmpty()) {
+                    Toast.makeText(this, "수령할 항목을 1개 이상 선택해 주세요.", Toast.LENGTH_SHORT).show()
+                } else {
+                    requestClaimSelected(chosen)
+                }
+            }
+            .setNeutralButton("전체 수령") { _, _ ->
+                requestClaimSelected(ArrayList(items))
+            }
+            .setNegativeButton("취소", null)
+            .show()
+    }
+
+    private fun requestClaimSelected(selectedNames: ArrayList<String>) {
+        if (!DropsStateRepository.state.value.isRunning) {
+            Toast.makeText(this, "먼저 자동 실행을 시작해 주세요.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val intent = Intent(this, DropsForegroundService::class.java).apply {
+            action = DropsForegroundService.ACTION_CLAIM_SELECTED
+            putStringArrayListExtra(DropsForegroundService.EXTRA_SELECTED_DROP_NAMES, selectedNames)
+        }
+        startService(intent)
+        Toast.makeText(this, "${selectedNames.size}개 드롭스 수령을 진행합니다.", Toast.LENGTH_SHORT).show()
     }
 
     private fun renderLogText(logs: List<String>) {

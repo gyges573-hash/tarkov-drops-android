@@ -21,6 +21,8 @@ data class DropsStatus(
     val playerState: String = "대기 중",
     val perfStatsText: String = "-",
     val dropProgressText: String = "진행 중인 드롭스 없음",
+    val readyToClaimCount: Int = 0,
+    val readyDropNames: List<String> = emptyList(),
     val claimedCount: Int = 0,
     val needsLogin: Boolean = false,
     val logs: List<String> = emptyList()

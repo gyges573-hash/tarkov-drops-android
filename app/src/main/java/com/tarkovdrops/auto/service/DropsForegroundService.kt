@@ -142,6 +142,15 @@ class DropsForegroundService : LifecycleService() {
                 }
                 return START_STICKY
             }
+            ACTION_CLAIM_SELECTED -> {
+                val selected = intent.getStringArrayListExtra(EXTRA_SELECTED_DROP_NAMES) ?: arrayListOf()
+                if (selected.isNotEmpty() && currentMode != ServiceMode.IDLE) {
+                    lifecycleScope.launch {
+                        checkInventoryNow(manual = true, selectedDropNames = selected)
+                    }
+                }
+                return START_STICKY
+            }
             ACTION_SWITCH_CHANNEL -> {
                 if (currentMode == ServiceMode.WATCHING) {
                     lifecycleScope.launch {
@@ -677,11 +686,16 @@ class DropsForegroundService : LifecycleService() {
                     ?.removePrefix("• ")?.trim()
                     ?: "진행률 확인 중"
                 val stateLabel = if (isHealthyStreaming) "정상 재생" else "연결/확인 중"
+                val subSummary = if (status.readyToClaimCount > 0) {
+                    "달성 ${status.readyToClaimCount} · 수령 ${prefs.totalClaimedCount}"
+                } else {
+                    "수령 ${prefs.totalClaimedCount}개"
+                }
                 NotificationContent(
                     title = nTitle,
                     line1 = progLine,
                     line2 = "$stateLabel · $claimTag (데이터 절약 모드 ${ResourceBlocker.totalBlocked()}건 차단)",
-                    subText = "수령 ${prefs.totalClaimedCount}개"
+                    subText = subSummary
                 )
             }
         }
@@ -868,9 +882,10 @@ class DropsForegroundService : LifecycleService() {
     @SuppressLint("JavascriptInterface")
     private fun createManagedWebView(
         isWatchView: Boolean,
-        useResourceBlocker: Boolean = isWatchView
+        useResourceBlocker: Boolean = isWatchView,
+        useDesktopUserAgent: Boolean = true
     ): BackgroundWebView {
-        return BackgroundWebView(this).apply {
+        return BackgroundWebView(this, useDesktopUserAgent = useDesktopUserAgent).apply {
             if (isWatchView) {
                 setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
                 addJavascriptInterface(WatchJsBridge(), "TarkovBridge")
@@ -1361,12 +1376,18 @@ class DropsForegroundService : LifecycleService() {
         }
     }
 
-    private suspend fun checkInventoryNow(manual: Boolean) = inventoryMutex.withLock {
+    private suspend fun checkInventoryNow(
+        manual: Boolean,
+        selectedDropNames: List<String>? = null
+    ) = inventoryMutex.withLock {
         val (allowed, _) = isNetworkAllowed()
         if (!allowed || !TwitchConfig.isLoggedIn()) return@withLock
 
         val targetGame = prefs.targetGame
-        if (manual) {
+        val selectiveMode = !selectedDropNames.isNullOrEmpty()
+        if (selectiveMode) {
+            DropsStateRepository.log("선택 드롭스 수령 요청 (${selectedDropNames!!.size}개)")
+        } else if (manual) {
             DropsStateRepository.log("인벤토리 확인 중")
         }
 
@@ -1377,11 +1398,15 @@ class DropsForegroundService : LifecycleService() {
             try {
                 tempWebView = withContext(Dispatchers.Main) {
                     ensureOverlayContainer()
-                    // Keep ResourceBlocker OFF on inventory WebView so Twitch's Client-Integrity
-                    // and DropsPage_ClaimDropRewards mutation run identically to standard Chrome
-                    // (native blockNetworkImage still prevents image downloads).
-                    createManagedWebView(isWatchView = false, useResourceBlocker = false).apply {
-                        setStealthImageBlocking(true)
+                    // Use native Android User-Agent (matches Sec-CH-UA & LoginActivity session),
+                    // disable ResourceBlocker and image blocking on /drops/inventory so Twitch's
+                    // Kasada Client-Integrity & DropsPage_ClaimDropRewards succeed identically to Chrome.
+                    createManagedWebView(
+                        isWatchView = false,
+                        useResourceBlocker = false,
+                        useDesktopUserAgent = false
+                    ).apply {
+                        setStealthImageBlocking(false)
                         alpha = if (prefs.showPreview) 0.01f else 1f
                         overlayContainer?.addView(
                             this,
@@ -1395,8 +1420,12 @@ class DropsForegroundService : LifecycleService() {
                     }
                 }
 
-                val autoClaim = prefs.autoClaimDrops
-                val invJs = TwitchScripts.scanAndClaimInventoryJs(targetGame.jsMode, autoClaim)
+                val autoClaim = if (selectiveMode) false else prefs.autoClaimDrops
+                val invJs = TwitchScripts.scanAndClaimInventoryJs(
+                    targetMode = targetGame.jsMode,
+                    autoClaim = autoClaim,
+                    selectedNames = selectedDropNames.orEmpty()
+                )
                 var result = pollUntilReady(initialDelayMs = 3_500L, stepMs = 1_500L, maxAttempts = 5) {
                     withContext(Dispatchers.Main) {
                         tempWebView.evaluateJavascript(TwitchScripts.INSTALL_INVENTORY_CLAIM_OBSERVER_JS, null)
@@ -1450,6 +1479,16 @@ class DropsForegroundService : LifecycleService() {
                 val needsLink = result.optBoolean("needsAccountLink", false)
                 val maxPct = result.optInt("maxProgressPct", -1)
 
+                val unclickedReadyNames = mutableListOf<String>()
+                val readyArr = result.optJSONArray("readyDrops")
+                if (readyArr != null) {
+                    for (i in 0 until readyArr.length()) {
+                        val n = readyArr.optString(i).trim()
+                        if (n.isNotEmpty()) unclickedReadyNames.add(n)
+                    }
+                }
+                val finalReadyNames = unclickedReadyNames.toMutableList()
+
                 if (targetFound || claimedNow > 0 || readyToClaim > 0) {
                     emptyInventoryChecks = 0
                 } else {
@@ -1480,12 +1519,16 @@ class DropsForegroundService : LifecycleService() {
                 if (claimedNow > 0) {
                     // Wait for Twitch DropsPage_ClaimDropRewards response, retry once if button is still active,
                     // and only count drops confirmed removed/disabled from the DOM.
-                    val allConfirmed = mutableListOf<String>()
+                    var allConfirmed = mutableListOf<String>()
+                    var lastGqlAttempted = 0
+                    var lastGqlSucceeded = 0
                     var lastGqlStatus = ""
                     var lastGqlError = ""
+                    var lastRejectReason = ""
                     var remainingCount = claimedNow
+                    var remainingPendingNames = emptyList<String>()
 
-                    delay(2_500L)
+                    delay(3_500L)
                     for (attempt in 0 until 4) {
                         val verify = evalWebViewJson(tempWebView, TwitchScripts.VERIFY_CLAIMED_DROPS_JS)
                         if (verify != null) {
@@ -1497,15 +1540,36 @@ class DropsForegroundService : LifecycleService() {
                                 }
                             }
                             remainingCount = verify.optInt("remainingCount", 0)
+                            val remArr = verify.optJSONArray("remainingNames")
+                            val remList = mutableListOf<String>()
+                            if (remArr != null) {
+                                for (i in 0 until remArr.length()) {
+                                    val rn = remArr.optString(i).trim()
+                                    if (rn.isNotEmpty()) remList.add(rn)
+                                }
+                            }
+                            remainingPendingNames = remList
+                            lastGqlAttempted = verify.optInt("gqlAttempted", lastGqlAttempted)
+                            lastGqlSucceeded = verify.optInt("gqlSucceeded", lastGqlSucceeded)
                             lastGqlStatus = verify.optString("gqlStatus", lastGqlStatus)
                             lastGqlError = verify.optString("gqlError", lastGqlError)
+                            val rej = verify.optString("rejectReason", "")
+                            if (rej.isNotBlank()) lastRejectReason = rej
+                            val loading = verify.optInt("loadingCount", 0)
+                            if (remainingCount <= 0) break
+                            if (attempt == 1 && loading == 0) {
+                                // Retry click once only if button is NOT still loading
+                                evalWebViewJson(tempWebView, TwitchScripts.RETRY_PENDING_CLAIMS_JS)
+                            }
                         }
                         if (remainingCount <= 0) break
-                        if (attempt == 0) {
-                            // Retry click once after Twitch's Client-Integrity warmup settles
-                            evalWebViewJson(tempWebView, TwitchScripts.RETRY_PENDING_CLAIMS_JS)
+                        delay(2_000L)
+                    }
+
+                    if (remainingPendingNames.isNotEmpty()) {
+                        for (rn in remainingPendingNames) {
+                            if (!finalReadyNames.contains(rn)) finalReadyNames.add(rn)
                         }
-                        delay(1_800L)
                     }
 
                     val uniqueConfirmed = mutableListOf<String>()
@@ -1527,12 +1591,15 @@ class DropsForegroundService : LifecycleService() {
                             "드롭스 수령 완료 (+${delta}개)",
                             "누적 ${newTotal}개 · $names"
                         )
+                    } else if (lastRejectReason.isNotBlank()) {
+                        DropsStateRepository.log("수령 제외: $lastRejectReason")
                     } else if (remainingCount > 0) {
                         val gqlDiag = listOfNotNull(
+                            "GQL ${lastGqlSucceeded}/${lastGqlAttempted}".takeIf { lastGqlAttempted > 0 },
                             lastGqlStatus.takeIf { it.isNotBlank() },
                             lastGqlError.takeIf { it.isNotBlank() }
-                        ).joinToString("/").ifBlank { "응답 대기" }
-                        DropsStateRepository.log("수령 미반영 (${remainingCount}건 버튼 유지 · $gqlDiag) · 다음 주기 재시도")
+                        ).joinToString(" · ").ifBlank { "응답 대기" }
+                        DropsStateRepository.log("수령 미반영 (${remainingCount}건 대기 · $gqlDiag) · 다음 주기 재시도")
                     } else {
                         DropsStateRepository.log("이미 수령 처리된 드롭스 (중복 카운트 방지)")
                     }
@@ -1554,10 +1621,13 @@ class DropsForegroundService : LifecycleService() {
                     DropsStateRepository.log("BSG 계정 미연동 감지 (profile.tarkov.com 확인)")
                 }
 
+                val finalReadyCount = finalReadyNames.size
                 val summaries = result.optJSONArray("progressSummaries")
                 val progressText = buildString {
-                    if (!autoClaim && readyToClaim > 0) {
-                        append("수령 대기 ${readyToClaim}개 (자동 수령 OFF)")
+                    if (finalReadyCount > 0) {
+                        append("달성(수령 가능) ${finalReadyCount}개: ")
+                        append(finalReadyNames.take(3).joinToString(", "))
+                        if (finalReadyCount > 3) append(" 외 ${finalReadyCount - 3}개")
                         if (summaries != null && summaries.length() > 0) append("\n")
                     }
                     if (summaries != null && summaries.length() > 0) {
@@ -1565,7 +1635,7 @@ class DropsForegroundService : LifecycleService() {
                             if (i > 0) append("\n")
                             append("• ").append(summaries.optString(i))
                         }
-                    } else if (readyToClaim == 0) {
+                    } else if (finalReadyCount == 0) {
                         if (targetFound) {
                             append("[${targetGame.shortBadge}] 드롭스 진행률 집계 중")
                         } else {
@@ -1577,6 +1647,8 @@ class DropsForegroundService : LifecycleService() {
                 DropsStateRepository.update {
                     it.copy(
                         dropProgressText = progressText,
+                        readyToClaimCount = finalReadyCount,
+                        readyDropNames = finalReadyNames.toList(),
                         claimedCount = prefs.totalClaimedCount,
                         perfStatsText = buildPerfSummary()
                     )
@@ -1726,6 +1798,8 @@ class DropsForegroundService : LifecycleService() {
         const val ACTION_START = "com.tarkovdrops.auto.ACTION_START"
         const val ACTION_STOP = "com.tarkovdrops.auto.ACTION_STOP"
         const val ACTION_CHECK_INVENTORY = "com.tarkovdrops.auto.ACTION_CHECK_INVENTORY"
+        const val ACTION_CLAIM_SELECTED = "com.tarkovdrops.auto.ACTION_CLAIM_SELECTED"
+        const val EXTRA_SELECTED_DROP_NAMES = "selected_drop_names"
         const val ACTION_SWITCH_CHANNEL = "com.tarkovdrops.auto.ACTION_SWITCH_CHANNEL"
         const val ACTION_UPDATE_PREVIEW = "com.tarkovdrops.auto.ACTION_UPDATE_PREVIEW"
         const val ACTION_UPDATE_TARGET_GAME = "com.tarkovdrops.auto.ACTION_UPDATE_TARGET_GAME"
