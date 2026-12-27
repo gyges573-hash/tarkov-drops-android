@@ -325,16 +325,19 @@
                     </LinearLayout>
 
                     <LinearLayout
+                        android:id="@+id/layoutReadyCount"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:layout_marginEnd="14dp"
+                        android:background="?attr/selectableItemBackgroundBorderless"
+                        android:clickable="true"
+                        android:focusable="true"
                         android:gravity="end"
                         android:orientation="vertical">
 
                         <TextView
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:text="달성(대기)"
+                            android:text="달성(수령 가능)"
                             android:textColor="@color/text_secondary"
                             android:textSize="11sp" />
 
@@ -347,41 +350,6 @@
                             android:textColor="@color/text_muted"
                             android:textSize="15sp"
                             android:textStyle="bold" />
-                    </LinearLayout>
-
-                    <LinearLayout
-                        android:id="@+id/layoutClaimedCount"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:background="?attr/selectableItemBackgroundBorderless"
-                        android:clickable="true"
-                        android:focusable="true"
-                        android:gravity="end"
-                        android:orientation="vertical">
-
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="수령 완료 ↺"
-                            android:textColor="@color/text_secondary"
-                            android:textSize="11sp" />
-
-                        <TextView
-                            android:id="@+id/tvClaimedCount"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="2dp"
-                            android:text="0개"
-                            android:textColor="@color/status_ok"
-                            android:textSize="15sp"
-                            android:textStyle="bold" />
-
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="탭 초기화"
-                            android:textColor="@color/text_muted"
-                            android:textSize="9sp" />
                     </LinearLayout>
                 </LinearLayout>
 
@@ -408,7 +376,7 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:text="자동 수령 ON · 달성 시 즉시 수령"
+                        android:text="100% 달성 시 알림 · 트위치에서 바로 수령"
                         android:textColor="@color/text_secondary"
                         android:textSize="11sp" />
 
@@ -686,18 +654,10 @@
                 </com.google.android.material.textfield.TextInputLayout>
 
                 <com.google.android.material.switchmaterial.SwitchMaterial
-                    android:id="@+id/switchAutoClaim"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:text="드롭스 자동 수령 (끄면 달성 목록에서 선택 수령)"
-                    android:textColor="@color/text_primary"
-                    android:textSize="13sp" />
-
-                <com.google.android.material.switchmaterial.SwitchMaterial
                     android:id="@+id/switchWifiOnly"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
                     android:text="Wi-Fi 연결 시에만 방송 재생"
                     android:textColor="@color/text_primary"
                     android:textSize="13sp" />

@@ -12,13 +12,20 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -26,6 +33,9 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import com.google.android.material.bottomsheet.BottomSheetBehavior
+import com.google.android.material.bottomsheet.BottomSheetDialog
+import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.tarkovdrops.auto.R
 import com.tarkovdrops.auto.data.AppPrefs
@@ -88,6 +98,8 @@ class MainActivity : AppCompatActivity() {
     private var notifSystemPromptTried = false
     private var openedNotifSettings = false
     private var logsExpanded = false
+    private var inventoryPopupDialog: BottomSheetDialog? = null
+    private var inventoryPopupWebView: WebView? = null
 
     private val notifPermLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -109,12 +121,25 @@ class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
 
         prefs = AppPrefs(this)
-        DropsStateRepository.update { it.copy(claimedCount = prefs.totalClaimedCount) }
 
         setupInputsAndListeners()
         observeDropsState()
         binding.tvAppVersion.text = "버전 v${currentAppVersion()}"
         checkForUpdates(manual = false)
+
+        if (intent?.getBooleanExtra(EXTRA_OPEN_INVENTORY_POPUP, false) == true) {
+            intent.removeExtra(EXTRA_OPEN_INVENTORY_POPUP)
+            binding.root.post { showInventoryMiniPopup() }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_OPEN_INVENTORY_POPUP, false)) {
+            intent.removeExtra(EXTRA_OPEN_INVENTORY_POPUP)
+            showInventoryMiniPopup()
+        }
     }
 
     override fun onResume() {
@@ -152,6 +177,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         bsgCheckJob?.cancel()
         updateCheckJob?.cancel()
+        dismissInventoryMiniPopup()
         super.onDestroy()
     }
 
@@ -188,16 +214,6 @@ class MainActivity : AppCompatActivity() {
                 prefs.preferredStreamersRaw = s?.toString() ?: ""
             }
         })
-
-        binding.switchAutoClaim.isChecked = prefs.autoClaimDrops
-        binding.switchAutoClaim.setOnCheckedChangeListener { _, isChecked ->
-            prefs.autoClaimDrops = isChecked
-            DropsStateRepository.log(if (isChecked) "자동 수령 ON" else "자동 수령 OFF (선택 수령 모드)")
-            renderStatus(DropsStateRepository.state.value)
-            if (DropsStateRepository.state.value.isRunning) {
-                sendServiceAction(DropsForegroundService.ACTION_REFRESH_NOTIFICATION)
-            }
-        }
 
         binding.switchWifiOnly.isChecked = prefs.wifiOnly
         binding.switchWifiOnly.setOnCheckedChangeListener { _, isChecked ->
@@ -296,32 +312,16 @@ class MainActivity : AppCompatActivity() {
             DropsStateRepository.clearLogs()
         }
 
-        binding.tvReadyCount.setOnClickListener {
-            openSelectClaimDialog()
+        binding.layoutReadyCount.setOnClickListener {
+            openReadyDropsDialog()
         }
 
         binding.btnSelectClaim.setOnClickListener {
-            openSelectClaimDialog()
+            openReadyDropsDialog()
         }
 
         binding.btnOpenInventory.setOnClickListener {
-            openExternalUrl(TwitchConfig.TWITCH_INVENTORY_URL)
-        }
-
-        binding.layoutClaimedCount.setOnClickListener {
-            MaterialAlertDialogBuilder(this)
-                .setTitle("누적 수령 횟수 초기화")
-                .setMessage("현재 표시된 누적 수령 횟수(${prefs.totalClaimedCount}개)를 0개로 초기화할까요?\n(실제 트위치/인게임 드롭스에는 영향이 없습니다.)")
-                .setPositiveButton("초기화") { _, _ ->
-                    prefs.resetClaimedCount()
-                    DropsStateRepository.update { it.copy(claimedCount = 0) }
-                    if (DropsStateRepository.state.value.isRunning) {
-                        sendServiceAction(DropsForegroundService.ACTION_REFRESH_NOTIFICATION)
-                    }
-                    Toast.makeText(this, "수령 횟수를 초기화했습니다.", Toast.LENGTH_SHORT).show()
-                }
-                .setNegativeButton("취소", null)
-                .show()
+            showInventoryMiniPopup()
         }
 
         binding.btnCheckUpdate.setOnClickListener {
@@ -802,18 +802,14 @@ class MainActivity : AppCompatActivity() {
                 if (status.readyToClaimCount > 0) R.color.accent_gold else R.color.text_muted
             )
         )
-        binding.tvClaimedCount.text = "${status.claimedCount}개"
         binding.tvDropProgress.text = status.dropProgressText
         binding.tvPlayerState.text = status.playerState
         binding.tvPerfStats.text = status.perfStatsText
 
-        binding.tvClaimModeHint.text = when {
-            status.readyToClaimCount > 0 ->
-                "달성 ${status.readyToClaimCount}개 대기 중 · 원하는 항목만 골라 수령 가능"
-            prefs.autoClaimDrops ->
-                "자동 수령 ON · 100% 달성 시 자동 수령"
-            else ->
-                "선택 수령 모드 · 100% 달성 시 목록에 모아두고 직접 선택"
+        binding.tvClaimModeHint.text = if (status.readyToClaimCount > 0) {
+            "달성 ${status.readyToClaimCount}개 대기 중 · 트위치에서 바로 수령하세요"
+        } else {
+            "100% 달성 시 알림 · 트위치에서 바로 수령"
         }
         binding.btnSelectClaim.text = if (status.readyToClaimCount > 0) {
             "달성 목록 (${status.readyToClaimCount})"
@@ -832,7 +828,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun openSelectClaimDialog() {
+    private fun openReadyDropsDialog() {
         val status = DropsStateRepository.state.value
         val items = status.readyDropNames
         if (items.isEmpty()) {
@@ -840,48 +836,206 @@ class MainActivity : AppCompatActivity() {
                 sendServiceAction(DropsForegroundService.ACTION_CHECK_INVENTORY)
                 Toast.makeText(this, "달성된 드롭스가 없어 인벤토리를 새로 확인합니다.", Toast.LENGTH_SHORT).show()
             } else {
-                Toast.makeText(this, "수령 가능한 달성 드롭스가 없습니다.", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "현재 수령 가능한 달성 드롭스가 없습니다.", Toast.LENGTH_SHORT).show()
             }
             return
         }
 
-        val labels = items.toTypedArray()
-        val checked = BooleanArray(labels.size) { true }
-
         MaterialAlertDialogBuilder(this)
-            .setTitle("달성한 드롭스 목록 (${labels.size}개)")
-            .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
-                checked[which] = isChecked
-            }
+            .setTitle("달성 완료 드롭스 (${items.size}개)")
+            .setItems(items.toTypedArray(), null)
             .setPositiveButton("트위치에서 바로 받기") { _, _ ->
-                openExternalUrl(TwitchConfig.TWITCH_INVENTORY_URL)
-            }
-            .setNeutralButton("앱 내 선택 수령 시도") { _, _ ->
-                val chosen = ArrayList<String>()
-                for (i in labels.indices) {
-                    if (checked[i]) chosen.add(labels[i])
-                }
-                if (chosen.isEmpty()) {
-                    Toast.makeText(this, "수령할 항목을 1개 이상 선택해 주세요.", Toast.LENGTH_SHORT).show()
-                } else {
-                    requestClaimSelected(chosen)
-                }
+                showInventoryMiniPopup()
             }
             .setNegativeButton("닫기", null)
             .show()
     }
 
-    private fun requestClaimSelected(selectedNames: ArrayList<String>) {
-        if (!DropsStateRepository.state.value.isRunning) {
-            Toast.makeText(this, "먼저 자동 실행을 시작해 주세요.", Toast.LENGTH_SHORT).show()
-            return
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun showInventoryMiniPopup() {
+        if (!ensureLoggedIn()) return
+        dismissInventoryMiniPopup()
+
+        val density = resources.displayMetrics.density
+        val dp = { v: Int -> (v * density).toInt() }
+        val sheetHeight = (resources.displayMetrics.heightPixels * 0.82f).toInt()
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(ContextCompat.getColor(this@MainActivity, R.color.bg_card))
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                sheetHeight
+            )
         }
-        val intent = Intent(this, DropsForegroundService::class.java).apply {
-            action = DropsForegroundService.ACTION_CLAIM_SELECTED
-            putStringArrayListExtra(DropsForegroundService.EXTRA_SELECTED_DROP_NAMES, selectedNames)
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(10), dp(10), dp(8))
         }
-        startService(intent)
-        Toast.makeText(this, "${selectedNames.size}개 드롭스 수령을 진행합니다.", Toast.LENGTH_SHORT).show()
+
+        val titleTv = TextView(this).apply {
+            text = "트위치 드롭스 인벤토리"
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_gold))
+            textSize = 14f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val webView = WebView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+            val cm = CookieManager.getInstance()
+            cm.setAcceptCookie(true)
+            cm.setAcceptThirdPartyCookies(this, true)
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                useWideViewPort = true
+                loadWithOverviewMode = true
+                setSupportZoom(true)
+                builtInZoomControls = true
+                displayZoomControls = false
+                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            }
+        }
+
+        val progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3))
+        }
+
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                progressBar.progress = newProgress
+                progressBar.visibility = if (newProgress >= 100) View.GONE else View.VISIBLE
+            }
+        }
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): Boolean {
+                val scheme = request?.url?.scheme?.lowercase() ?: ""
+                return scheme != "http" && scheme != "https"
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                CookieManager.getInstance().flush()
+            }
+        }
+
+        val btnRefresh = MaterialButton(
+            this,
+            null,
+            com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = "새로고침"
+            textSize = 11f
+            insetTop = 0
+            insetBottom = 0
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(dp(8), 0, dp(8), 0)
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)).apply {
+                marginEnd = dp(6)
+            }
+            setOnClickListener { webView.reload() }
+        }
+
+        val btnBrowser = MaterialButton(
+            this,
+            null,
+            com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = "브라우저"
+            textSize = 11f
+            insetTop = 0
+            insetBottom = 0
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(dp(8), 0, dp(8), 0)
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_gold))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)).apply {
+                marginEnd = dp(6)
+            }
+            setOnClickListener {
+                dismissInventoryMiniPopup()
+                openExternalUrl(TwitchConfig.TWITCH_INVENTORY_URL)
+            }
+        }
+
+        val btnClose = MaterialButton(this).apply {
+            text = "닫기"
+            textSize = 11f
+            insetTop = 0
+            insetBottom = 0
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(dp(10), 0, dp(10), 0)
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.bg_root))
+            backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this@MainActivity, R.color.accent_gold))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32))
+            setOnClickListener { dismissInventoryMiniPopup() }
+        }
+
+        header.addView(titleTv)
+        header.addView(btnRefresh)
+        header.addView(btnBrowser)
+        header.addView(btnClose)
+
+        root.addView(header)
+        root.addView(progressBar)
+        root.addView(webView)
+
+        val dialog = BottomSheetDialog(this)
+        dialog.setContentView(root)
+        dialog.behavior.apply {
+            peekHeight = sheetHeight
+            state = BottomSheetBehavior.STATE_EXPANDED
+            isDraggable = false
+        }
+        dialog.setOnDismissListener {
+            cleanupPopupWebView()
+            if (DropsStateRepository.state.value.isRunning) {
+                sendServiceAction(DropsForegroundService.ACTION_CHECK_INVENTORY)
+            }
+        }
+
+        inventoryPopupDialog = dialog
+        inventoryPopupWebView = webView
+        webView.loadUrl(TwitchConfig.TWITCH_INVENTORY_URL)
+        dialog.show()
+    }
+
+    private fun dismissInventoryMiniPopup() {
+        try {
+            inventoryPopupDialog?.dismiss()
+        } catch (_: Exception) {
+        }
+        inventoryPopupDialog = null
+        cleanupPopupWebView()
+    }
+
+    private fun cleanupPopupWebView() {
+        inventoryPopupWebView?.let { wv ->
+            try {
+                CookieManager.getInstance().flush()
+                wv.stopLoading()
+                wv.loadUrl("about:blank")
+                (wv.parent as? ViewGroup)?.removeView(wv)
+                wv.destroy()
+            } catch (_: Exception) {
+            }
+        }
+        inventoryPopupWebView = null
     }
 
     private fun renderLogText(logs: List<String>) {
@@ -970,5 +1124,9 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
             startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
         }
+    }
+
+    companion object {
+        const val EXTRA_OPEN_INVENTORY_POPUP = "open_inventory_popup"
     }
 }
