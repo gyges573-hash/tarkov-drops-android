@@ -12,30 +12,22 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
-import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.webkit.CookieManager
-import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
-import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
-import android.widget.LinearLayout
-import android.widget.ProgressBar
-import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.browser.customtabs.CustomTabColorSchemeParams
+import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
-import com.google.android.material.bottomsheet.BottomSheetBehavior
-import com.google.android.material.bottomsheet.BottomSheetDialog
-import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.tarkovdrops.auto.R
 import com.tarkovdrops.auto.data.AppPrefs
@@ -98,8 +90,7 @@ class MainActivity : AppCompatActivity() {
     private var notifSystemPromptTried = false
     private var openedNotifSettings = false
     private var logsExpanded = false
-    private var inventoryPopupDialog: BottomSheetDialog? = null
-    private var inventoryPopupWebView: WebView? = null
+    private var openedInventoryTab = false
 
     private val notifPermLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -129,7 +120,7 @@ class MainActivity : AppCompatActivity() {
 
         if (intent?.getBooleanExtra(EXTRA_OPEN_INVENTORY_POPUP, false) == true) {
             intent.removeExtra(EXTRA_OPEN_INVENTORY_POPUP)
-            binding.root.post { showInventoryMiniPopup() }
+            binding.root.post { openInventoryCustomTab() }
         }
     }
 
@@ -138,7 +129,7 @@ class MainActivity : AppCompatActivity() {
         setIntent(intent)
         if (intent.getBooleanExtra(EXTRA_OPEN_INVENTORY_POPUP, false)) {
             intent.removeExtra(EXTRA_OPEN_INVENTORY_POPUP)
-            showInventoryMiniPopup()
+            openInventoryCustomTab()
         }
     }
 
@@ -147,6 +138,13 @@ class MainActivity : AppCompatActivity() {
         refreshLoginStatusUi()
         refreshBsgLinkUi()
         refreshPermissionsUi()
+
+        if (openedInventoryTab) {
+            openedInventoryTab = false
+            if (DropsStateRepository.state.value.isRunning) {
+                sendServiceAction(DropsForegroundService.ACTION_CHECK_INVENTORY)
+            }
+        }
 
         if (guidedPermFlowActive) {
             if (openedNotifSettings) {
@@ -177,7 +175,6 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         bsgCheckJob?.cancel()
         updateCheckJob?.cancel()
-        dismissInventoryMiniPopup()
         super.onDestroy()
     }
 
@@ -321,7 +318,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnOpenInventory.setOnClickListener {
-            showInventoryMiniPopup()
+            openInventoryCustomTab()
         }
 
         binding.btnCheckUpdate.setOnClickListener {
@@ -845,197 +842,32 @@ class MainActivity : AppCompatActivity() {
             .setTitle("달성 완료 드롭스 (${items.size}개)")
             .setItems(items.toTypedArray(), null)
             .setPositiveButton("트위치에서 바로 받기") { _, _ ->
-                showInventoryMiniPopup()
+                openInventoryCustomTab()
             }
             .setNegativeButton("닫기", null)
             .show()
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
-    private fun showInventoryMiniPopup() {
-        if (!ensureLoggedIn()) return
-        dismissInventoryMiniPopup()
-
-        val density = resources.displayMetrics.density
-        val dp = { v: Int -> (v * density).toInt() }
-        val sheetHeight = (resources.displayMetrics.heightPixels * 0.82f).toInt()
-
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(ContextCompat.getColor(this@MainActivity, R.color.bg_card))
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                sheetHeight
-            )
-        }
-
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), dp(10), dp(10), dp(8))
-        }
-
-        val titleTv = TextView(this).apply {
-            text = "트위치 드롭스 인벤토리"
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_gold))
-            textSize = 14f
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-
-        val webView = WebView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                0,
-                1f
-            )
-            val cm = CookieManager.getInstance()
-            cm.setAcceptCookie(true)
-            cm.setAcceptThirdPartyCookies(this, true)
-            settings.apply {
-                javaScriptEnabled = true
-                domStorageEnabled = true
-                databaseEnabled = true
-                useWideViewPort = true
-                loadWithOverviewMode = true
-                setSupportZoom(true)
-                builtInZoomControls = true
-                displayZoomControls = false
-                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-            }
-        }
-
-        val progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3))
-        }
-
-        webView.webChromeClient = object : WebChromeClient() {
-            override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                progressBar.progress = newProgress
-                progressBar.visibility = if (newProgress >= 100) View.GONE else View.VISIBLE
-            }
-        }
-        webView.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(
-                view: WebView?,
-                request: WebResourceRequest?
-            ): Boolean {
-                val scheme = request?.url?.scheme?.lowercase() ?: ""
-                return scheme != "http" && scheme != "https"
-            }
-
-            override fun onPageFinished(view: WebView?, url: String?) {
-                super.onPageFinished(view, url)
-                CookieManager.getInstance().flush()
-            }
-        }
-
-        val btnRefresh = MaterialButton(
-            this,
-            null,
-            com.google.android.material.R.attr.materialButtonOutlinedStyle
-        ).apply {
-            text = "새로고침"
-            textSize = 11f
-            insetTop = 0
-            insetBottom = 0
-            minWidth = 0
-            minimumWidth = 0
-            setPadding(dp(8), 0, dp(8), 0)
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)).apply {
-                marginEnd = dp(6)
-            }
-            setOnClickListener { webView.reload() }
-        }
-
-        val btnBrowser = MaterialButton(
-            this,
-            null,
-            com.google.android.material.R.attr.materialButtonOutlinedStyle
-        ).apply {
-            text = "브라우저"
-            textSize = 11f
-            insetTop = 0
-            insetBottom = 0
-            minWidth = 0
-            minimumWidth = 0
-            setPadding(dp(8), 0, dp(8), 0)
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_gold))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)).apply {
-                marginEnd = dp(6)
-            }
-            setOnClickListener {
-                dismissInventoryMiniPopup()
-                openExternalUrl(TwitchConfig.TWITCH_INVENTORY_URL)
-            }
-        }
-
-        val btnClose = MaterialButton(this).apply {
-            text = "닫기"
-            textSize = 11f
-            insetTop = 0
-            insetBottom = 0
-            minWidth = 0
-            minimumWidth = 0
-            setPadding(dp(10), 0, dp(10), 0)
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.bg_root))
-            backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this@MainActivity, R.color.accent_gold))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32))
-            setOnClickListener { dismissInventoryMiniPopup() }
-        }
-
-        header.addView(titleTv)
-        header.addView(btnRefresh)
-        header.addView(btnBrowser)
-        header.addView(btnClose)
-
-        root.addView(header)
-        root.addView(progressBar)
-        root.addView(webView)
-
-        val dialog = BottomSheetDialog(this)
-        dialog.setContentView(root)
-        dialog.behavior.apply {
-            peekHeight = sheetHeight
-            state = BottomSheetBehavior.STATE_EXPANDED
-            isDraggable = false
-        }
-        dialog.setOnDismissListener {
-            cleanupPopupWebView()
-            if (DropsStateRepository.state.value.isRunning) {
-                sendServiceAction(DropsForegroundService.ACTION_CHECK_INVENTORY)
-            }
-        }
-
-        inventoryPopupDialog = dialog
-        inventoryPopupWebView = webView
-        webView.loadUrl(TwitchConfig.TWITCH_INVENTORY_URL)
-        dialog.show()
-    }
-
-    private fun dismissInventoryMiniPopup() {
+    private fun openInventoryCustomTab() {
+        openedInventoryTab = true
+        val uri = Uri.parse(TwitchConfig.TWITCH_INVENTORY_URL)
         try {
-            inventoryPopupDialog?.dismiss()
+            val sheetHeight = (resources.displayMetrics.heightPixels * 0.84f).toInt()
+            val toolbarColor = ContextCompat.getColor(this, R.color.bg_card)
+            val darkColors = CustomTabColorSchemeParams.Builder()
+                .setToolbarColor(toolbarColor)
+                .setNavigationBarColor(toolbarColor)
+                .build()
+            val customTabsIntent = CustomTabsIntent.Builder()
+                .setColorScheme(CustomTabsIntent.COLOR_SCHEME_DARK)
+                .setDefaultColorSchemeParams(darkColors)
+                .setShowTitle(true)
+                .setInitialActivityHeightPx(sheetHeight)
+                .build()
+            customTabsIntent.launchUrl(this, uri)
         } catch (_: Exception) {
+            openExternalUrl(TwitchConfig.TWITCH_INVENTORY_URL)
         }
-        inventoryPopupDialog = null
-        cleanupPopupWebView()
-    }
-
-    private fun cleanupPopupWebView() {
-        inventoryPopupWebView?.let { wv ->
-            try {
-                CookieManager.getInstance().flush()
-                wv.stopLoading()
-                wv.loadUrl("about:blank")
-                (wv.parent as? ViewGroup)?.removeView(wv)
-                wv.destroy()
-            } catch (_: Exception) {
-            }
-        }
-        inventoryPopupWebView = null
     }
 
     private fun renderLogText(logs: List<String>) {
