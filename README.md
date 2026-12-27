@@ -3,8 +3,8 @@
 안드로이드 스마트폰에서 유튜브·크롬 등 다른 앱을 사용하면서 **Escape from Tarkov (본편)** 및 **Escape from Tarkov: Arena** 트위치 드롭스를 백그라운드로 자동 적립·수령하는 앱입니다.
 
 ## 다운로드 (Releases)
-오른쪽 **Releases** 페이지에서 최신 `TarkovDropsAuto_v*.apk`를 다운로드해 설치하세요.
-*(Android 8.0 이상 지원 · 약 1.7 MB)*
+- 최신 릴리스 페이지: https://github.com/gyges573-hash/tarkov-drops-android/releases/latest
+- `TarkovDropsAuto_v331.apk`를 다운로드해 설치하세요. *(Android 8.0 이상 지원 · 1.74 MB)*
 
 ## 주요 기능
 - **원버튼 자동 실행 (대기 / 시청 자동 전환)**:
