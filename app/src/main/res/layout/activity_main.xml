@@ -632,7 +632,7 @@
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Event Log Card -->
+        <!-- Collapsible Event Log Card (Collapsed by default) -->
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -649,42 +649,65 @@
                 android:padding="16dp">
 
                 <LinearLayout
+                    android:id="@+id/layoutLogHeader"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
+                    android:clickable="true"
+                    android:focusable="true"
                     android:gravity="center_vertical"
-                    android:orientation="horizontal">
+                    android:orientation="horizontal"
+                    android:paddingVertical="2dp">
 
                     <TextView
+                        android:id="@+id/tvLogHeader"
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:text="로그"
+                        android:text="실행 로그 (0건)"
                         android:textColor="@color/accent_gold"
                         android:textSize="13sp"
                         android:textStyle="bold" />
 
                     <TextView
-                        android:id="@+id/btnClearLog"
+                        android:id="@+id/tvLogToggle"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:padding="4dp"
-                        android:text="지우기"
+                        android:text="펼쳐보기 ▾"
                         android:textColor="@color/text_secondary"
                         android:textSize="12sp" />
                 </LinearLayout>
 
-                <TextView
-                    android:id="@+id/tvLogs"
+                <LinearLayout
+                    android:id="@+id/layoutLogContent"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:background="@color/bg_card_elevated"
-                    android:fontFamily="monospace"
-                    android:minHeight="120dp"
-                    android:padding="10dp"
-                    android:text="트위치 로그인 후 자동 실행 시작을 누르세요."
-                    android:textColor="@color/text_secondary"
-                    android:textSize="11sp" />
+                    android:orientation="vertical"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:id="@+id/tvLogs"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:background="@color/bg_card_elevated"
+                        android:fontFamily="monospace"
+                        android:minHeight="110dp"
+                        android:padding="10dp"
+                        android:text="기록된 로그가 없습니다."
+                        android:textColor="@color/text_secondary"
+                        android:textSize="11sp" />
+
+                    <TextView
+                        android:id="@+id/btnClearLog"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_gravity="end"
+                        android:layout_marginTop="6dp"
+                        android:padding="4dp"
+                        android:text="로그 지우기"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="12sp" />
+                </LinearLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 

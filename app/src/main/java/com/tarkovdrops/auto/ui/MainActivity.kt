@@ -87,6 +87,7 @@ class MainActivity : AppCompatActivity() {
 
     private var notifSystemPromptTried = false
     private var openedNotifSettings = false
+    private var logsExpanded = false
 
     private val notifPermLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -281,6 +282,15 @@ class MainActivity : AppCompatActivity() {
             showSinglePermissionDialog(RequiredPerm.BATTERY)
         }
 
+        binding.layoutLogHeader.setOnClickListener {
+            logsExpanded = !logsExpanded
+            binding.layoutLogContent.visibility = if (logsExpanded) View.VISIBLE else View.GONE
+            binding.tvLogToggle.text = if (logsExpanded) "접기 ▴" else "펼쳐보기 ▾"
+            if (logsExpanded) {
+                renderLogText(DropsStateRepository.state.value.logs)
+            }
+        }
+
         binding.btnClearLog.setOnClickListener {
             DropsStateRepository.clearLogs()
         }
@@ -311,6 +321,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun checkForUpdates(manual: Boolean) {
         if (updateCheckJob?.isActive == true) return
+        if (!manual) {
+            val elapsed = System.currentTimeMillis() - prefs.lastAutoUpdateCheckMs
+            if (elapsed < 12 * 60 * 60 * 1000L) return
+            prefs.lastAutoUpdateCheckMs = System.currentTimeMillis()
+        }
         val currentVer = currentAppVersion()
         if (manual) {
             binding.btnCheckUpdate.isEnabled = false
@@ -756,15 +771,22 @@ class MainActivity : AppCompatActivity() {
         binding.tvPlayerState.text = status.playerState
         binding.tvPerfStats.text = status.perfStatsText
 
-        binding.tvLogs.text = if (status.logs.isEmpty()) {
-            "트위치 로그인 후 자동 실행 시작을 누르세요."
-        } else {
-            status.logs.asReversed().joinToString("\n")
+        binding.tvLogHeader.text = "실행 로그 (${status.logs.size}건)"
+        if (logsExpanded) {
+            renderLogText(status.logs)
         }
 
         if (status.needsLogin) {
             refreshLoginStatusUi()
             refreshBsgLinkUi()
+        }
+    }
+
+    private fun renderLogText(logs: List<String>) {
+        binding.tvLogs.text = if (logs.isEmpty()) {
+            "기록된 로그가 없습니다."
+        } else {
+            logs.asReversed().joinToString("\n")
         }
     }
 

@@ -52,6 +52,10 @@ class AppPrefs(context: Context) {
         get() = prefs.getBoolean(KEY_PERM_INTRO_SHOWN, false)
         set(value) = prefs.edit().putBoolean(KEY_PERM_INTRO_SHOWN, value).apply()
 
+    var lastAutoUpdateCheckMs: Long
+        get() = prefs.getLong(KEY_LAST_AUTO_UPDATE_MS, 0L)
+        set(value) = prefs.edit().putLong(KEY_LAST_AUTO_UPDATE_MS, value).apply()
+
     var totalClaimedCount: Int
         get() = prefs.getInt(KEY_CLAIMED_COUNT, 0)
         set(value) = prefs.edit().putInt(KEY_CLAIMED_COUNT, value).apply()
@@ -73,6 +77,7 @@ class AppPrefs(context: Context) {
         private const val KEY_BSG_LINK_STATE = "bsg_link_state"
         private const val KEY_BSG_LINKED_LABEL = "bsg_linked_label"
         private const val KEY_PERM_INTRO_SHOWN = "perm_intro_shown"
+        private const val KEY_LAST_AUTO_UPDATE_MS = "last_auto_update_ms"
         private const val KEY_CLAIMED_COUNT = "claimed_count"
     }
 }

@@ -680,7 +680,7 @@ class DropsForegroundService : LifecycleService() {
                 NotificationContent(
                     title = nTitle,
                     line1 = progLine,
-                    line2 = "$stateLabel · $claimTag · 차단 ${ResourceBlocker.totalBlocked()}건",
+                    line2 = "$stateLabel · $claimTag (데이터 절약 모드 ${ResourceBlocker.totalBlocked()}건 차단)",
                     subText = "수령 ${prefs.totalClaimedCount}개"
                 )
             }
@@ -1561,14 +1561,8 @@ class DropsForegroundService : LifecycleService() {
 
     private fun buildPerfSummary(): String {
         val blocked = ResourceBlocker.totalBlocked()
-        val chatTag = if (lastChatCollapsed) "채팅WS 차단" else "채팅 접기 대기"
-        val healthSec = (if (isHealthyStreaming) HEALTH_STEADY_MS else HEALTH_RECOVER_MS) / 1000
-        val invLabel = when (currentInventoryIntervalMs) {
-            INVENTORY_NEAR_COMPLETE_MS -> "90s"
-            INVENTORY_IDLE_MS -> "8m"
-            else -> "5m"
-        }
-        return "${lastVideoHeight}p(64×36) · $chatTag · 차단 ${blocked}건 · ${healthSec}s/$invLabel"
+        val chatTag = if (lastChatCollapsed) "채팅 차단" else "채팅 접기 대기"
+        return "${lastVideoHeight}p 음소거 · $chatTag · 데이터 절약 모드 ${blocked}건 차단"
     }
 
     private fun handleLoginExpired() {
