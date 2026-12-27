@@ -13,17 +13,14 @@ object TwitchConfig {
     const val TWITCH_CONNECTIONS_URL = "https://www.twitch.tv/settings/connections"
     const val BSG_PROFILE_URL = "https://profile.tarkov.com/profile"
 
-    // Twitch canonical DropsEnabled tag ID
-    private const val DROPS_TAG_QUERY = "?tl=c2542d6d-cd10-4532-919b-3d19f30a768b"
-
     const val TARKOV_DROPS_DIRECTORY_URL =
-        "https://www.twitch.tv/directory/category/escape-from-tarkov$DROPS_TAG_QUERY"
+        "https://www.twitch.tv/directory/category/escape-from-tarkov?sort=VIEWER_COUNT"
 
     const val TARKOV_DIRECTORY_FALLBACK_URL =
         "https://www.twitch.tv/directory/category/escape-from-tarkov"
 
     const val ARENA_DROPS_DIRECTORY_URL =
-        "https://www.twitch.tv/directory/category/escape-from-tarkov-arena$DROPS_TAG_QUERY"
+        "https://www.twitch.tv/directory/category/escape-from-tarkov-arena?sort=VIEWER_COUNT"
 
     const val ARENA_DIRECTORY_FALLBACK_URL =
         "https://www.twitch.tv/directory/category/escape-from-tarkov-arena"

@@ -468,7 +468,7 @@ class MainActivity : AppCompatActivity() {
                         )
                     if (done) return@repeat
                     withContext(Dispatchers.Main) {
-                        tempWv.evaluateJavascript("window.scrollTo(0, document.body.scrollHeight);", null)
+                        tempWv.evaluateJavascript(TwitchScripts.scrollTwitchContainersJs(1400), null)
                     }
                     delay(1_400L)
                 }

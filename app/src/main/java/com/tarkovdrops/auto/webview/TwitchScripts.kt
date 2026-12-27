@@ -322,7 +322,30 @@ object TwitchScripts {
     """.trimIndent()
 
     /**
-     * Extracts live Drops-enabled channel logins from either EFT or EFT: Arena directory DOM.
+     * Scrolls Twitch's real scroll containers (SimpleBar / root-scroller) instead of window,
+     * since Twitch desktop sets body overflow:hidden.
+     */
+    fun scrollTwitchContainersJs(deltaPx: Int): String = """
+        (function() {
+          try {
+            const els = Array.from(document.querySelectorAll(
+              '[data-a-target="root-scroller"], .simplebar-scroll-content, .scrollable-area, main'
+            ));
+            for (const el of els) {
+              if (el && el.scrollHeight > el.clientHeight + 20) {
+                el.scrollTop = (el.scrollTop || 0) + $deltaPx;
+              }
+            }
+            window.scrollBy(0, $deltaPx);
+          } catch (e) {}
+          return 'ok';
+        })();
+    """.trimIndent()
+
+    /**
+     * Extracts live Drops-enabled channel logins from either EFT or EFT: Arena directory DOM,
+     * prioritizes verified DropsEnabled/드롭활성화됨 tags sorted by viewer count descending,
+     * and reports whether Drops are visibly active in the category.
      */
     val EXTRACT_CHANNELS_JS: String = """
         (function() {
@@ -334,10 +357,31 @@ object TwitchScripts {
             'signup', 'search', 'videos', 'following', 'prime', 'bits'
           ]);
 
+          const isOfficialDropTag = (txt) => /^(drops\s*enabled|드롭스?\s*활성화(됨)?|drops)$/i.test((txt || '').trim());
+
+          const parseViewers = (txt) => {
+            try {
+              const s = (txt || '').replace(/,/g, '');
+              let m = s.match(/(\d+(?:\.\d+)?)\s*만/);
+              if (m) return Math.round(parseFloat(m[1]) * 10000);
+              m = s.match(/(\d+(?:\.\d+)?)\s*천/);
+              if (m) return Math.round(parseFloat(m[1]) * 1000);
+              m = s.match(/(\d+(?:\.\d+)?)\s*[kK]\b/);
+              if (m) return Math.round(parseFloat(m[1]) * 1000);
+              m = s.match(/시청자\s*(\d+)/);
+              if (m) return parseInt(m[1], 10);
+              m = s.match(/(\d+)\s*viewers?/i);
+              if (m) return parseInt(m[1], 10);
+            } catch (e) {}
+            return 0;
+          };
+
+          const verifiedDrops = [];
+          const fallback = [];
+          let hasBsgLive = false;
+
           try {
             const cards = Array.from(document.querySelectorAll('article, [data-target="directory-first-item"], .tw-tower > div'));
-            const dropTagged = [];
-            const fallback = [];
 
             const extractSlugFromAnchor = (a) => {
               const href = a.getAttribute('href') || '';
@@ -354,32 +398,47 @@ object TwitchScripts {
               const slug = extractSlugFromAnchor(link);
               if (!slug || seen.has(slug)) continue;
               seen.add(slug);
-              const cardText = (card.innerText || '').toLowerCase();
-              if (cardText.includes('drops') || cardText.includes('드롭스')) {
-                dropTagged.push(slug);
+
+              const cardText = card.innerText || '';
+              const viewers = parseViewers(cardText);
+              const tagEls = Array.from(card.querySelectorAll('a[href*="/tags/"], button, .tw-tag, span'));
+              const hasOfficialTag = tagEls.some(el => isOfficialDropTag(el.innerText));
+              if (slug === 'battlestategames') hasBsgLive = true;
+
+              if (hasOfficialTag) {
+                verifiedDrops.push({ slug, viewers });
               } else {
-                fallback.push(slug);
+                fallback.push({ slug, viewers });
               }
             }
 
-            if (dropTagged.length === 0 && fallback.length === 0) {
+            if (verifiedDrops.length === 0 && fallback.length === 0) {
               const links = Array.from(document.querySelectorAll('a[data-a-target="preview-card-channel-link"], a[data-a-target="preview-card-image-link"]'));
               for (const link of links) {
                 const slug = extractSlugFromAnchor(link);
                 if (slug && !seen.has(slug)) {
                   seen.add(slug);
-                  fallback.push(slug);
+                  fallback.push({ slug, viewers: 0 });
                 }
               }
             }
 
-            const combined = dropTagged.length > 0 ? dropTagged.concat(fallback) : fallback;
-            for (const s of combined.slice(0, 20)) {
-              channels.push(s);
+            verifiedDrops.sort((a, b) => b.viewers - a.viewers);
+            fallback.sort((a, b) => b.viewers - a.viewers);
+
+            const combined = verifiedDrops.concat(fallback);
+            for (const item of combined.slice(0, 20)) {
+              channels.push(item.slug);
             }
           } catch (e) {}
 
-          return JSON.stringify({ url: location.href, channels });
+          return JSON.stringify({
+            url: location.href,
+            channels,
+            verifiedDropCount: verifiedDrops.length,
+            hasBsgLive,
+            dropsLikelyActive: verifiedDrops.length >= 2 || hasBsgLive
+          });
         })();
     """.trimIndent()
 
@@ -563,30 +622,34 @@ object TwitchScripts {
               return JSON.stringify(out);
             }
 
-            const accordions = Array.from(main.querySelectorAll('button[aria-expanded], .accordion-header, [data-test-selector*="DropsCampaign"]'));
+            const accordions = Array.from(main.querySelectorAll('button[aria-expanded], .accordion-header, [data-test-selector*="DropsCampaign"], a[href*="escape-from-tarkov"]'));
             out.totalCampaigns = accordions.length;
 
-            const inspectText = (txt) => {
-              const g = classifyGame('', txt);
+            const inspectText = (href, txt) => {
+              const g = classifyGame(href, txt);
               if (g === 'arena' && !out.arenaActive) {
                 out.arenaActive = true;
-                out.arenaTitle = txt.slice(0, 110);
+                out.arenaTitle = (txt || 'Escape from Tarkov: Arena').slice(0, 110);
               } else if (g === 'eft' && !out.eftActive) {
                 out.eftActive = true;
-                out.eftTitle = txt.slice(0, 110);
+                out.eftTitle = (txt || 'Escape from Tarkov').slice(0, 110);
               }
             };
 
             for (const el of accordions) {
+              const href = el.getAttribute ? (el.getAttribute('href') || '') : '';
               const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
-              if (txt) inspectText(txt);
+              if (href || txt) inspectText(href, txt);
             }
 
             if (!out.eftActive && !out.arenaActive) {
-              const candidates = Array.from(main.querySelectorAll('h3, h4, h5, p, a, button'));
+              const candidates = Array.from(main.querySelectorAll('h3, h4, h5, p, a, button, span'));
               for (const el of candidates) {
+                const href = el.getAttribute ? (el.getAttribute('href') || '') : '';
                 const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
-                if (txt.length >= 6 && txt.length <= 140) inspectText(txt);
+                if (href.includes('escape-from-tarkov') || (txt.length >= 6 && txt.length <= 160)) {
+                  inspectText(href, txt);
+                }
               }
             }
 
