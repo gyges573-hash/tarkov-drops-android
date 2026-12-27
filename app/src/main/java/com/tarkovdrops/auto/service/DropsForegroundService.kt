@@ -109,6 +109,7 @@ class DropsForegroundService : LifecycleService() {
     private var loginAlertSent: Boolean = false
     private var lastReadyToClaimAlertCount: Int = 0
     private var peakTotalDropCount: Int = 0
+    private var allDoneConfirmStreak: Int = 0
     private var pausedAfterAllDropsCompleted: Boolean = false
     private var completedCampaignSignature: String = ""
     private var pausedNetworkReason: String = ""
@@ -228,6 +229,7 @@ class DropsForegroundService : LifecycleService() {
         loginAlertSent = false
         emptyInventoryChecks = 0
         peakTotalDropCount = 0
+        allDoneConfirmStreak = 0
         pausedAfterAllDropsCompleted = false
         completedCampaignSignature = ""
         pausedNetworkReason = ""
@@ -1445,20 +1447,26 @@ class DropsForegroundService : LifecycleService() {
                 val invJs = TwitchScripts.scanInventoryJs(targetGame.jsMode)
                 var result = pollUntilReady(initialDelayMs = 3_500L, stepMs = 1_500L, maxAttempts = 5) {
                     val r = evalWebViewJson(tempWebView, invJs)
-                    val hasProgress = (r?.optJSONArray("progressSummaries")?.length() ?: 0) > 0
+                    val hasProgress = (r?.optInt("inProgressDropCount", 0) ?: 0) > 0
+                    val rawTotalNow = r?.optInt("totalDropCount", 0) ?: 0
                     val ready = r != null && (
                         r.optBoolean("loggedOut", false) ||
-                            r.optInt("readyToClaimCount", 0) > 0 ||
-                            (r.optBoolean("targetFound", false) && hasProgress)
+                            (r.optBoolean("targetFound", false) && hasProgress) ||
+                            (r.optInt("readyToClaimCount", 0) > 0 && (peakTotalDropCount == 0 || rawTotalNow >= peakTotalDropCount))
                         )
                     r to ready
                 }
                 if (result != null &&
                     result.optBoolean("targetFound", false) &&
-                    result.optInt("readyToClaimCount", 0) == 0 &&
+                    result.optInt("inProgressDropCount", 0) == 0 &&
                     !result.optBoolean("loggedOut", false)
                 ) {
-                    delay(1_500L)
+                    // Scroll & re-check so campaigns below the fold (e.g. Day 1 + Quest Drops) are both loaded
+                    val scrollJs = TwitchScripts.scrollTwitchContainersJs(900)
+                    withContext(Dispatchers.Main) {
+                        tempWebView.evaluateJavascript(scrollJs, null)
+                    }
+                    delay(2_000L)
                     result = evalWebViewJson(tempWebView, invJs) ?: result
                 }
                 if (result != null &&
@@ -1470,17 +1478,6 @@ class DropsForegroundService : LifecycleService() {
                         tempWebView.evaluateJavascript(scrollJs, null)
                     }
                     delay(1_500L)
-                    result = evalWebViewJson(tempWebView, invJs) ?: result
-                }
-
-                // Double-check before declaring 100% all-drops-done so partial renders never stop watching prematurely
-                if (result != null &&
-                    result.optBoolean("targetFound", false) &&
-                    !result.optBoolean("loggedOut", false) &&
-                    result.optInt("inProgressDropCount", 0) == 0 &&
-                    (result.optInt("readyToClaimCount", 0) > 0 || result.optInt("totalDropCount", 0) > 0)
-                ) {
-                    delay(3_000L)
                     result = evalWebViewJson(tempWebView, invJs) ?: result
                 }
 
@@ -1542,17 +1539,9 @@ class DropsForegroundService : LifecycleService() {
                 if (rawTotal > peakTotalDropCount) {
                     peakTotalDropCount = rawTotal
                 }
-                val effectiveTotal = if (rawTotal > 0 || peakTotalDropCount > 0) {
-                    maxOf(rawTotal, peakTotalDropCount)
-                } else {
-                    readyNames.size
-                }
-                val effectiveCompleted = if (effectiveTotal > 0) {
-                    maxOf(rawCompleted, (effectiveTotal - inProgressCount).coerceAtLeast(0))
-                        .coerceAtMost(effectiveTotal)
-                } else {
-                    readyNames.size
-                }
+                // Never inflate completedDropCount from unloaded cards when inProgressCount == 0
+                val effectiveTotal = if (rawTotal > 0) rawTotal else peakTotalDropCount
+                val effectiveCompleted = rawCompleted.coerceAtMost(effectiveTotal.coerceAtLeast(rawCompleted))
 
                 if (targetFound || readyToClaim > 0) {
                     emptyInventoryChecks = 0
@@ -1582,11 +1571,24 @@ class DropsForegroundService : LifecycleService() {
                 }
 
                 val finalReadyCount = readyNames.size
-                val allCompletedNow = targetFound &&
+                val looksAllCompleted = targetFound &&
                     inProgressCount == 0 &&
                     !eftInProgress &&
                     !arenaInProgress &&
-                    (finalReadyCount > 0 || effectiveTotal > 0)
+                    (finalReadyCount > 0 || effectiveTotal > 0) &&
+                    (peakTotalDropCount == 0 || rawTotal >= peakTotalDropCount || claimedNames.size >= peakTotalDropCount)
+
+                if (looksAllCompleted) {
+                    allDoneConfirmStreak += 1
+                } else {
+                    allDoneConfirmStreak = 0
+                }
+                // Require 2 consecutive independent checks before stopping stream to prevent false alarms
+                val allCompletedNow = looksAllCompleted && allDoneConfirmStreak >= 2
+                if (looksAllCompleted && !allCompletedNow) {
+                    currentInventoryIntervalMs = 60_000L
+                    DropsStateRepository.log("전체 달성 후보 감지 -> 1분 후 재확인 후 시청 중단 여부 결정")
+                }
 
                 if (allCompletedNow) {
                     allDoneResult = Triple(effectiveCompleted, effectiveTotal, readyNames.toList())

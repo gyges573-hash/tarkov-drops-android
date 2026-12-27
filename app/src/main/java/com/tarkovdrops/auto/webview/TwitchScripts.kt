@@ -666,41 +666,119 @@ object TwitchScripts {
 
               let hasIncomplete = false;
               let containerInProgress = 0;
-              let containerBar100 = 0;
-              const bars = Array.from(container.querySelectorAll('[role="progressbar"]'));
-              for (const bar of bars) {
-                const now = bar.getAttribute('aria-valuenow');
-                if (now !== null && now !== '') {
-                  const pct = parseInt(now, 10);
-                  if (!isNaN(pct) && pct < 100) {
-                    hasIncomplete = true;
-                    containerInProgress += 1;
-                    if (pct > out.maxProgressPct) out.maxProgressPct = pct;
-                  } else if (!isNaN(pct) && pct >= 100) {
-                    containerBar100 += 1;
+              let containerClaimed = 0;
+
+              const readProgressPct = (el) => {
+                if (!el) return null;
+                const ariaNow = el.getAttribute && el.getAttribute('aria-valuenow');
+                if (ariaNow !== null && ariaNow !== '') {
+                  const p = parseFloat(ariaNow);
+                  if (!isNaN(p)) return p <= 1 && ariaNow.indexOf('.') !== -1 ? Math.round(p * 100) : Math.round(p);
+                }
+                if (el.tagName && el.tagName.toUpperCase() === 'PROGRESS') {
+                  const v = parseFloat(el.getAttribute('value'));
+                  const m = parseFloat(el.getAttribute('max') || '100');
+                  if (!isNaN(v) && !isNaN(m) && m > 0) {
+                    return Math.round((v / m) * 100);
                   }
-                  // Find tightest individual reward card text for this progressbar
-                  let cardTxt = '';
-                  let cur = bar.parentElement;
-                  for (let k = 0; k < 5 && cur && cur !== container; k++) {
-                    const barCountHere = cur.querySelectorAll('[role="progressbar"]').length;
-                    if (barCountHere > 1) break;
-                    const t = normText(cur.innerText || '');
-                    if (t.length >= 2 && t.length <= 120) cardTxt = t;
-                    cur = cur.parentElement;
+                }
+                return null;
+              };
+
+              const extractPctFromText = (txt) => {
+                const m = (txt || '').match(/(\d{1,3})\s*%/);
+                if (!m) return null;
+                const p = parseInt(m[1], 10);
+                return isNaN(p) ? null : p;
+              };
+
+              const bars = Array.from(container.querySelectorAll('progress, [role="progressbar"]'));
+              const barTileSet = new Set();
+
+              // Strategy 1: Inspect the rewards grid tiles directly (handles <progress>, [role="progressbar"],
+              // CSS progress bars with "75%/1시간" text, Claim buttons, and Claimed tiles uniformly)
+              let gridHandled = false;
+              const anchorEl = bars[0] || claimBtnsInContainer[0];
+              if (anchorEl) {
+                let tile = anchorEl;
+                for (let k = 0; k < 6 && tile && tile.parentElement && tile.parentElement !== container; k++) {
+                  const p = tile.parentElement;
+                  const pChildren = Array.from(p.children || []);
+                  const rewardTiles = pChildren.filter(ch => {
+                    const t = normText(ch.innerText || '');
+                    const hasBar = Boolean(ch.querySelector && ch.querySelector('progress, [role="progressbar"]'));
+                    const hasClaim = Boolean(ch.querySelector && Array.from(ch.querySelectorAll('button')).some(b => isClaimButton(b)));
+                    const hasPct = /\d{1,3}\s*%/.test(t);
+                    const hasMedia = Boolean(ch.querySelector && ch.querySelector('img, svg'));
+                    return hasBar || hasClaim || hasPct || (hasMedia && t.length >= 2 && t.length <= 120);
+                  });
+                  if (rewardTiles.length >= Math.max(1, claimBtnsInContainer.length, bars.length) && rewardTiles.length <= 30) {
+                    gridHandled = true;
+                    for (const ch of rewardTiles) {
+                      const chTxt = normText(ch.innerText || '');
+                      const chHasClaim = Array.from(ch.querySelectorAll('button')).some(b => isButtonClickable(b) && isClaimButton(b));
+                      if (chHasClaim) continue; // Already counted in readyToClaimCount
+
+                      const chBar = ch.querySelector('progress, [role="progressbar"]');
+                      let pct = readProgressPct(chBar);
+                      if (pct === null) pct = extractPctFromText(chTxt);
+
+                      if (pct !== null && pct < 100) {
+                        hasIncomplete = true;
+                        containerInProgress += 1;
+                        if (pct > out.maxProgressPct) out.maxProgressPct = pct;
+                        const entry = gameTag + ' ' + (chTxt.slice(0, 56) || (pct + '%'));
+                        out.progressSummaries.push(entry);
+                        out.inProgressDrops.push(entry);
+                        barTileSet.add(ch);
+                      } else if (pct !== null && pct >= 100) {
+                        containerClaimed += 1;
+                        const entry = gameTag + ' ' + (chTxt.slice(0, 56) || '100%');
+                        out.claimedDrops.push(entry);
+                      } else if (/수령함|수령\s*완료|획득|claimed|완료/i.test(chTxt) || (ch.querySelector('svg') && !chBar)) {
+                        // Only count as claimed if it truly has no <100% text anywhere
+                        containerClaimed += 1;
+                        out.claimedDrops.push(gameTag + ' ' + (chTxt.slice(0, 56) || ('수령 완료 #' + containerClaimed)));
+                      }
+                    }
+                    break;
                   }
-                  const summaryEntry = gameTag + ' ' + (cardTxt.slice(0, 56) || (now + '%'));
-                  out.progressSummaries.push(summaryEntry);
-                  if (!isNaN(pct) && pct < 100) {
-                    out.inProgressDrops.push(summaryEntry);
-                  } else if (!isNaN(pct) && pct >= 100) {
-                    out.claimedDrops.push(summaryEntry);
+                  tile = p;
+                }
+              }
+
+              // Strategy 2: Fallback if rewards grid wasn't matched as direct sibling tiles
+              if (!gridHandled) {
+                for (const bar of bars) {
+                  const pct = readProgressPct(bar);
+                  if (pct !== null) {
+                    let cardTxt = '';
+                    let cur = bar.parentElement;
+                    for (let k = 0; k < 5 && cur && cur !== container; k++) {
+                      const barCountHere = cur.querySelectorAll('progress, [role="progressbar"]').length;
+                      if (barCountHere > 1) break;
+                      const t = normText(cur.innerText || '');
+                      if (t.length >= 2 && t.length <= 120) cardTxt = t;
+                      cur = cur.parentElement;
+                    }
+                    const summaryEntry = gameTag + ' ' + (cardTxt.slice(0, 56) || (pct + '%'));
+                    if (pct < 100) {
+                      hasIncomplete = true;
+                      containerInProgress += 1;
+                      if (pct > out.maxProgressPct) out.maxProgressPct = pct;
+                      out.progressSummaries.push(summaryEntry);
+                      out.inProgressDrops.push(summaryEntry);
+                    } else {
+                      containerClaimed += 1;
+                      out.claimedDrops.push(summaryEntry);
+                    }
                   }
                 }
               }
 
-              if (bars.length === 0 && claimBtnsInContainer.length === 0) {
-                const pctMatches = cText.match(/\d{1,3}%/g);
+              // Strategy 3: Always scan text for "<100% / time" patterns (e.g. "75%/1시간") if still 0 inProgress
+              if (containerInProgress === 0) {
+                const pctMatches = cText.match(/\b(\d{1,2})\s*%/g);
                 if (pctMatches && pctMatches.length > 0) {
                   for (const m of pctMatches) {
                     const pct = parseInt(m, 10);
@@ -710,43 +788,9 @@ object TwitchScripts {
                       if (pct > out.maxProgressPct) out.maxProgressPct = pct;
                     }
                   }
-                  const summaryEntry = gameTag + ' 진행률 ' + pctMatches.slice(0, 3).join(' / ');
+                  const summaryEntry = gameTag + ' 진행률 ' + pctMatches.slice(0, 4).join(' / ');
                   out.progressSummaries.push(summaryEntry);
                   out.inProgressDrops.push(summaryEntry);
-                }
-              }
-
-              // Count total reward tiles in this campaign's reward grid to detect already-claimed tiles too
-              let containerClaimed = containerBar100;
-              const sampleAnchor = bars[0] || claimBtnsInContainer[0];
-              if (sampleAnchor) {
-                // Find the individual reward tile, then inspect its parent grid's children
-                let tile = sampleAnchor;
-                for (let k = 0; k < 6 && tile && tile.parentElement && tile.parentElement !== container; k++) {
-                  const p = tile.parentElement;
-                  const pChildren = Array.from(p.children || []);
-                  const matchingSiblings = pChildren.filter(ch => {
-                    const hasBar = Boolean(ch.querySelector && ch.querySelector('[role="progressbar"]'));
-                    const hasClaim = Boolean(ch.querySelector && Array.from(ch.querySelectorAll('button')).some(b => isClaimButton(b)));
-                    const hasMedia = Boolean(ch.querySelector && ch.querySelector('img, svg'));
-                    const tLen = normText(ch.innerText || '').length;
-                    return hasBar || hasClaim || (hasMedia && tLen >= 2 && tLen <= 120);
-                  });
-                  if (matchingSiblings.length >= (bars.length + claimBtnsInContainer.length) && matchingSiblings.length >= 1) {
-                    let claimedTiles = 0;
-                    for (const ch of matchingSiblings) {
-                      const chBar = ch.querySelector('[role="progressbar"]');
-                      const chClaim = Array.from(ch.querySelectorAll('button')).some(b => isClaimButton(b));
-                      if (!chBar && !chClaim) {
-                        claimedTiles += 1;
-                        const chTxt = normText(ch.innerText || '').slice(0, 56);
-                        out.claimedDrops.push(gameTag + ' ' + (chTxt || ('수령 완료 #' + claimedTiles)));
-                      }
-                    }
-                    if (claimedTiles > containerClaimed) containerClaimed = claimedTiles;
-                    break;
-                  }
-                  tile = p;
                 }
               }
 
