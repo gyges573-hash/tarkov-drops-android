@@ -4,7 +4,7 @@
 
 ## 다운로드 (Releases)
 - 최신 릴리스 페이지: https://github.com/gyges573-hash/tarkov-drops-android/releases/latest
-- `TarkovDropsAuto_v371.apk`를 다운로드해 설치하세요. *(Android 8.0 이상 지원 · 약 1.7 MB)*
+- `TarkovDropsAuto_v372.apk`를 다운로드해 설치하세요. *(Android 8.0 이상 지원 · 약 1.7 MB)*
 
 ## 주요 기능
 - **원버튼 자동 실행 (대기 / 시청 자동 전환)**:

@@ -1431,7 +1431,7 @@ class DropsForegroundService : LifecycleService() {
                         useDesktopUserAgent = true
                     ).apply {
                         setStealthImageBlocking(true)
-                        alpha = 0f
+                        alpha = if (prefs.showPreview) 0.01f else 0.5f
                         overlayContainer?.addView(
                             this,
                             0,
@@ -1445,7 +1445,7 @@ class DropsForegroundService : LifecycleService() {
                 }
 
                 val invJs = TwitchScripts.scanInventoryJs(targetGame.jsMode)
-                var result = pollUntilReady(initialDelayMs = 3_500L, stepMs = 1_500L, maxAttempts = 5) {
+                var result = pollUntilReady(initialDelayMs = 3_500L, stepMs = 1_500L, maxAttempts = 7) {
                     val r = evalWebViewJson(tempWebView, invJs)
                     val hasProgress = (r?.optInt("inProgressDropCount", 0) ?: 0) > 0
                     val rawTotalNow = r?.optInt("totalDropCount", 0) ?: 0
@@ -1500,6 +1500,29 @@ class DropsForegroundService : LifecycleService() {
                 val arenaInProgress = result.optBoolean("arenaInProgress", false)
                 val needsLink = result.optBoolean("needsAccountLink", false)
                 val maxPct = result.optInt("maxProgressPct", -1)
+
+                // Guard against transient empty/timed-out Twitch inventory loads:
+                // NEVER wipe valid progress (e.g. 9/10) down to fake 0/10 or reset alert dedup state.
+                val isTransientEmptyScan = !targetFound &&
+                    rawTotal == 0 &&
+                    readyToClaim == 0 &&
+                    inProgressCount == 0
+                if (isTransientEmptyScan) {
+                    emptyInventoryChecks += 1
+                    if (emptyInventoryChecks >= 3) {
+                        shouldRecheckCampaignEnded = true
+                    }
+                    if (manual) {
+                        val prev = DropsStateRepository.state.value
+                        val prevTag = if (prev.totalDropCount > 0) {
+                            " (${prev.completedDropCount}/${prev.totalDropCount})"
+                        } else {
+                            ""
+                        }
+                        DropsStateRepository.log("인벤토리 일시 지연 · 기존 현황 유지$prevTag")
+                    }
+                    return@withScanViewport
+                }
 
                 val readyNames = mutableListOf<String>()
                 val readyArr = result.optJSONArray("readyDrops")
@@ -1594,21 +1617,25 @@ class DropsForegroundService : LifecycleService() {
                     allDoneResult = Triple(effectiveCompleted, effectiveTotal, readyNames.toList())
                     allDoneSignature = currentSig
                 } else if (finalReadyCount > 0) {
-                    if (finalReadyCount != lastReadyToClaimAlertCount || manual) {
+                    val prevAlertCount = lastReadyToClaimAlertCount
+                    val countIncreased = finalReadyCount > prevAlertCount
+                    if (finalReadyCount != prevAlertCount || manual) {
                         lastReadyToClaimAlertCount = finalReadyCount
                         val previewNames = readyNames.take(3).joinToString(", ")
                         val ratioTag = if (effectiveTotal > 0) " ($effectiveCompleted/$effectiveTotal)" else ""
                         DropsStateRepository.log("달성 완료 ${finalReadyCount}개 대기 중$ratioTag ($previewNames)")
-                        postAlertNotification(
-                            NOTIFICATION_ID_CLAIMED,
-                            "드롭스 ${finalReadyCount}개 달성 완료$ratioTag · 눌러서 수령",
-                            if (previewNames.isNotBlank()) {
-                                "$previewNames · 탭하면 트위치 인벤토리가 바로 열립니다."
-                            } else {
-                                "탭하면 트위치 인벤토리가 바로 열립니다."
-                            },
-                            openInventoryPopup = true
-                        )
+                        if (countIncreased) {
+                            postAlertNotification(
+                                NOTIFICATION_ID_CLAIMED,
+                                "드롭스 ${finalReadyCount}개 달성 완료$ratioTag · 눌러서 수령",
+                                if (previewNames.isNotBlank()) {
+                                    "$previewNames · 탭하면 트위치 인벤토리가 바로 열립니다."
+                                } else {
+                                    "탭하면 트위치 인벤토리가 바로 열립니다."
+                                },
+                                openInventoryPopup = true
+                            )
+                        }
                     }
                 } else {
                     lastReadyToClaimAlertCount = 0
