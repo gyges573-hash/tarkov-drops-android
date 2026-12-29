@@ -751,7 +751,7 @@ class DropsForegroundService : LifecycleService() {
                             }
                         }
                         if (!hasNewInProgress) {
-                            DropsStateRepository.log("예약 확인: 오늘 드롭스 이미 완료됨 -> 다음 :01/:31까지 절전 대기")
+                            DropsStateRepository.log("예약 확인: 오늘 드롭스 이미 완료됨 -> 다음 :02/:32까지 절전 대기")
                             return@withLock CampaignCheckOutcome.INACTIVE
                         }
                     }

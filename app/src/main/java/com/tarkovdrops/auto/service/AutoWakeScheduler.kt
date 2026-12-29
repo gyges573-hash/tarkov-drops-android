@@ -11,8 +11,9 @@ import java.util.Calendar
 import java.util.TimeZone
 
 /**
- * Schedules zero-battery OS-level AlarmManager wakeups aligned to Twitch's exact :00 / :30
- * Drops rollover schedule — waking at :01 and :31 of every hour (00:01, 00:31, 01:01, 01:31, ...).
+ * Schedules zero-battery OS-level AlarmManager wakeups aligned to Twitch's :00 / :30
+ * Drops rollover schedule with a 2-minute server rollover buffer — waking at :02 and :32
+ * of every hour (00:02, 00:32, 01:02, 01:32, ...).
  */
 object AutoWakeScheduler {
 
@@ -21,13 +22,13 @@ object AutoWakeScheduler {
     private const val REQUEST_CODE_WAKE = 4101
 
     /**
-     * Computes the next :01 or :31 clock-aligned wake timestamp strictly after [nowMs].
+     * Computes the next :02 or :32 clock-aligned wake timestamp strictly after [nowMs].
      * Examples:
-     *  - 00:00:10 -> 00:01:00
-     *  - 00:01:00 -> 00:31:00
-     *  - 00:30:20 -> 00:31:00
-     *  - 00:31:00 -> 01:01:00
-     *  - 23:31:00 -> next day 00:01:00
+     *  - 00:00:10 -> 00:02:00
+     *  - 00:02:00 -> 00:32:00
+     *  - 00:30:20 -> 00:32:00
+     *  - 00:32:00 -> 01:02:00
+     *  - 23:32:00 -> next day 00:02:00
      */
     internal fun computeNextHalfHourSlotMs(
         nowMs: Long = System.currentTimeMillis(),
@@ -40,14 +41,14 @@ object AutoWakeScheduler {
         }
         val min = cal.get(Calendar.MINUTE)
         when {
-            min < 1 -> cal.set(Calendar.MINUTE, 1)
-            min < 31 -> cal.set(Calendar.MINUTE, 31)
+            min < 2 -> cal.set(Calendar.MINUTE, 2)
+            min < 32 -> cal.set(Calendar.MINUTE, 32)
             else -> {
                 cal.add(Calendar.HOUR_OF_DAY, 1)
-                cal.set(Calendar.MINUTE, 1)
+                cal.set(Calendar.MINUTE, 2)
             }
         }
-        // Ensure at least 20 seconds in the future so an alarm firing at 00:00:59 doesn't re-fire instantly
+        // Ensure at least 20 seconds in the future so an alarm firing at 00:01:59 doesn't re-fire instantly
         if (cal.timeInMillis <= nowMs + 20_000L) {
             cal.add(Calendar.MINUTE, 30)
         }
@@ -63,7 +64,7 @@ object AutoWakeScheduler {
 
         val now = System.currentTimeMillis()
         val triggerAtMs = computeNextHalfHourSlotMs(now)
-        val reason = reasonOverride ?: "매시 :01 / :31 자동 확인"
+        val reason = reasonOverride ?: "매시 :02 / :32 자동 확인"
 
         scheduleExactOrIdle(context, triggerAtMs)
         prefs.nextAutoWakeMs = triggerAtMs
@@ -100,7 +101,7 @@ object AutoWakeScheduler {
         val ts = prefs.nextAutoWakeMs
         val displayTs = if (ts > System.currentTimeMillis()) ts else computeNextHalfHourSlotMs()
         val whenStr = CampaignScheduleParser.formatShortDateTime(displayTs)
-        return "자동 예약됨 · 다음 확인 $whenStr (매시 :01/:31 · 별도 설정 불필요)"
+        return "자동 예약됨 · 다음 확인 $whenStr (매시 :02/:32 · 별도 설정 불필요)"
     }
 
     private fun scheduleExactOrIdle(context: Context, triggerAtMs: Long) {

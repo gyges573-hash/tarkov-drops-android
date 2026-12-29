@@ -1003,7 +1003,7 @@ class MainActivity : AppCompatActivity() {
                     if (earliestEnd != null) {
                         append("가장 가까운 종료 시각: $endStr\n")
                     }
-                    append("다음 자동 기상 예약: $wakeStr (매시 :01 / :31)\n")
+                    append("다음 자동 기상 예약: $wakeStr (매시 :02 / :32)\n")
                     val lines = if (campaignSummaries.isNotEmpty()) campaignSummaries else foundDates
                     if (lines.isNotEmpty()) {
                         append("\n감지된 트위치 공식 일정:\n")
