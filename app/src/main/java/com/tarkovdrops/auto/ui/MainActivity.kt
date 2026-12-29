@@ -45,6 +45,7 @@ import com.tarkovdrops.auto.service.DropsForegroundService
 import com.tarkovdrops.auto.webview.BackgroundWebView
 import com.tarkovdrops.auto.webview.ResourceBlocker
 import com.tarkovdrops.auto.webview.TwitchConfig
+import com.tarkovdrops.auto.webview.TwitchGqlClient
 import com.tarkovdrops.auto.webview.TwitchScripts
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -737,150 +738,154 @@ class MainActivity : AppCompatActivity() {
         DropsStateRepository.log("트위치 드롭스 일정 자동 확인 중")
 
         scheduleCheckJob = lifecycleScope.launch {
-            val rootView = findViewById<ViewGroup>(android.R.id.content)
-            var tempWv: BackgroundWebView? = null
-            val targetMode = prefs.targetGame.jsMode
+            val targetGame = prefs.targetGame
+            val targetMode = targetGame.jsMode
             val foundDates = mutableListOf<String>()
             val campaignSummaries = mutableListOf<String>()
             var totalSeenCampaigns = 0
             var loggedOut = false
 
-            try {
-                tempWv = withContext(Dispatchers.Main) {
-                    BackgroundWebView(this@MainActivity).apply {
-                        setStealthImageBlocking(true)
-                        setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
-                        isClickable = false
-                        isFocusable = false
-                        isFocusableInTouchMode = false
-                        webViewClient = object : WebViewClient() {
-                            override fun onPageStarted(
-                                view: WebView?,
-                                url: String?,
-                                favicon: android.graphics.Bitmap?
-                            ) {
-                                super.onPageStarted(view, url, favicon)
-                                view?.evaluateJavascript(TwitchScripts.INSTALL_CAMPAIGN_GQL_TAP_JS, null)
-                            }
-
-                            override fun shouldInterceptRequest(
-                                view: WebView?,
-                                request: WebResourceRequest?
-                            ): WebResourceResponse? =
-                                ResourceBlocker.shouldBlock(request, allowPreviewImages = false)
-                        }
-                        // Behind opaque NestedScrollView so touches/scrolling never freeze
-                        rootView.addView(this, 0, FrameLayout.LayoutParams(1080, 1920))
-                        loadUrl(TwitchConfig.TWITCH_CAMPAIGNS_URL)
+            // Stage 1 (Instant, ~0.3s, zero WebView): Direct official Twitch GQL ViewerDropsDashboard query
+            val gqlRes = TwitchGqlClient.fetchDropsCampaigns(targetGame)
+            if (gqlRes.authExpired) {
+                loggedOut = true
+            } else if (gqlRes.ok) {
+                totalSeenCampaigns = gqlRes.totalCampaignsOnTwitch
+                for (c in gqlRes.campaigns) {
+                    val gTag = if (c.gameKey == "arena") "[아레나]" else "[본편]"
+                    val statusTag = if (c.status == "UPCOMING") " (예정)" else ""
+                    val rangeText = when {
+                        c.startAtMs != null && c.endAtMs != null ->
+                            "${CampaignScheduleParser.formatShortDateTime(c.startAtMs)} ~ ${CampaignScheduleParser.formatShortDateTime(c.endAtMs)}"
+                        c.endAtMs != null ->
+                            "${CampaignScheduleParser.formatShortDateTime(c.endAtMs)}까지"
+                        else -> ""
+                    }
+                    val line = "$gTag ${c.name}$statusTag" + if (rangeText.isNotBlank()) " · $rangeText" else ""
+                    if (!campaignSummaries.contains(line)) campaignSummaries.add(line)
+                    if (c.endAtMs != null) {
+                        foundDates.add(java.time.Instant.ofEpochMilli(c.endAtMs).toString())
                     }
                 }
+            }
 
-                fun absorbCampaignJson(r: JSONObject?) {
-                    if (r == null) return
-                    val tot = r.optInt("totalCampaigns", 0)
-                    if (tot > totalSeenCampaigns) totalSeenCampaigns = tot
-                    r.optJSONArray("gqlCampaigns")?.let { arr ->
-                        for (i in 0 until arr.length()) {
-                            val obj = arr.optJSONObject(i) ?: continue
-                            val gTag = if (obj.optString("gameKey") == "arena") "[아레나]" else "[본편]"
-                            val name = obj.optString("name", "Drops").trim()
-                            val startIso = obj.optString("startAt", "")
-                            val endIso = obj.optString("endAt", "")
-                            val status = obj.optString("status", "")
-                            if (endIso.isNotBlank() && !foundDates.contains(endIso)) {
-                                foundDates.add(endIso)
+            // Stage 2 (Fallback only if direct GQL failed): WebView /drops/campaigns + /drops/inventory
+            if (!loggedOut && !gqlRes.ok) {
+                val rootView = findViewById<ViewGroup>(android.R.id.content)
+                var tempWv: BackgroundWebView? = null
+                try {
+                    tempWv = withContext(Dispatchers.Main) {
+                        BackgroundWebView(this@MainActivity).apply {
+                            setStealthImageBlocking(true)
+                            setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
+                            isClickable = false
+                            isFocusable = false
+                            isFocusableInTouchMode = false
+                            webViewClient = object : WebViewClient() {
+                                override fun onPageStarted(
+                                    view: WebView?,
+                                    url: String?,
+                                    favicon: android.graphics.Bitmap?
+                                ) {
+                                    super.onPageStarted(view, url, favicon)
+                                    view?.evaluateJavascript(TwitchScripts.INSTALL_CAMPAIGN_GQL_TAP_JS, null)
+                                }
+
+                                override fun shouldInterceptRequest(
+                                    view: WebView?,
+                                    request: WebResourceRequest?
+                                ): WebResourceResponse? =
+                                    ResourceBlocker.shouldBlock(request, allowPreviewImages = false)
                             }
-                            val startMs = CampaignScheduleParser.parseIsoTimestampMs(startIso)
-                            val endMs = CampaignScheduleParser.parseIsoTimestampMs(endIso)
-                            val rangeText = when {
-                                startMs != null && endMs != null ->
-                                    "${CampaignScheduleParser.formatShortDateTime(startMs)} ~ ${CampaignScheduleParser.formatShortDateTime(endMs)}"
-                                endMs != null ->
-                                    "${CampaignScheduleParser.formatShortDateTime(endMs)}까지"
-                                else -> ""
+                            // Behind opaque NestedScrollView so touches/scrolling never freeze
+                            rootView.addView(this, 0, FrameLayout.LayoutParams(1080, 1920))
+                            loadUrl(TwitchConfig.TWITCH_CAMPAIGNS_URL)
+                        }
+                    }
+
+                    fun absorbCampaignJson(r: JSONObject?) {
+                        if (r == null) return
+                        val tot = r.optInt("totalCampaigns", 0)
+                        if (tot > totalSeenCampaigns) totalSeenCampaigns = tot
+                        r.optJSONArray("gqlCampaigns")?.let { arr ->
+                            for (i in 0 until arr.length()) {
+                                val obj = arr.optJSONObject(i) ?: continue
+                                val gTag = if (obj.optString("gameKey") == "arena") "[아레나]" else "[본편]"
+                                val name = obj.optString("name", "Drops").trim()
+                                val startIso = obj.optString("startAt", "")
+                                val endIso = obj.optString("endAt", "")
+                                val status = obj.optString("status", "")
+                                if (endIso.isNotBlank() && !foundDates.contains(endIso)) {
+                                    foundDates.add(endIso)
+                                }
+                                val startMs = CampaignScheduleParser.parseIsoTimestampMs(startIso)
+                                val endMs = CampaignScheduleParser.parseIsoTimestampMs(endIso)
+                                val rangeText = when {
+                                    startMs != null && endMs != null ->
+                                        "${CampaignScheduleParser.formatShortDateTime(startMs)} ~ ${CampaignScheduleParser.formatShortDateTime(endMs)}"
+                                    endMs != null ->
+                                        "${CampaignScheduleParser.formatShortDateTime(endMs)}까지"
+                                    else -> ""
+                                }
+                                val statusTag = if (status.equals("UPCOMING", ignoreCase = true)) " (예정)" else ""
+                                val line = "$gTag $name$statusTag" + if (rangeText.isNotBlank()) " · $rangeText" else ""
+                                if (!campaignSummaries.contains(line)) campaignSummaries.add(line)
                             }
-                            val statusTag = if (status.equals("UPCOMING", ignoreCase = true)) " (예정)" else ""
-                            val line = "$gTag $name$statusTag" + if (rangeText.isNotBlank()) " · $rangeText" else ""
-                            if (!campaignSummaries.contains(line)) campaignSummaries.add(line)
                         }
-                    }
-                    r.optJSONArray("endTimeTexts")?.let { arr ->
-                        for (i in 0 until arr.length()) {
-                            val s = arr.optString(i).trim()
-                            if (s.isNotEmpty() && !foundDates.contains(s)) foundDates.add(s)
-                        }
-                    }
-                }
-
-                // 1) Wait for /drops/campaigns GQL response tap (usually arrives within 2.5~4s)
-                delay(2_800L)
-                val campJs = TwitchScripts.checkTarkovCampaignJs(targetMode, expandMatching = true)
-                var expanded = false
-                for (step in 0 until 10) {
-                    val r = evalJson(tempWv, campJs)
-                    if (r?.optBoolean("loggedOut", false) == true) {
-                        loggedOut = true
-                        break
-                    }
-                    absorbCampaignJson(r)
-                    if (r?.optBoolean("expandedJustNow", false) == true) {
-                        expanded = true
-                        delay(1_200L)
-                        val rExp = evalJson(
-                            tempWv,
-                            TwitchScripts.checkTarkovCampaignJs(targetMode, expandMatching = false)
-                        )
-                        absorbCampaignJson(rExp)
-                    }
-                    val gqlFinishedWithData = (r?.optBoolean("gqlReady", false) == true && step >= 2)
-                    if (campaignSummaries.isNotEmpty() || foundDates.isNotEmpty() || (gqlFinishedWithData && expanded)) {
-                        break
-                    }
-                    // Also scroll SimpleBar / .simplebar-content-wrapper for DOM fallback
-                    withContext(Dispatchers.Main) {
-                        tempWv.evaluateJavascript(TwitchScripts.scrollTwitchContainersJs(2400), null)
-                    }
-                    delay(900L)
-                }
-
-                // 2) Fallback: check /drops/inventory if /drops/campaigns yielded no dates
-                if (!loggedOut && foundDates.isEmpty() && campaignSummaries.isEmpty()) {
-                    withContext(Dispatchers.Main) {
-                        tempWv.loadUrl(TwitchConfig.TWITCH_INVENTORY_URL)
-                    }
-                    delay(3_000L)
-                    val invJs = TwitchScripts.scanInventoryJs(targetMode)
-                    repeat(3) { idx ->
-                        val r = evalJson(tempWv, invJs)
-                        if (r?.optBoolean("loggedOut", false) == true) {
-                            loggedOut = true
-                            return@repeat
-                        }
-                        r?.optJSONArray("endTimeTexts")?.let { arr ->
+                        r.optJSONArray("endTimeTexts")?.let { arr ->
                             for (i in 0 until arr.length()) {
                                 val s = arr.optString(i).trim()
                                 if (s.isNotEmpty() && !foundDates.contains(s)) foundDates.add(s)
                             }
                         }
-                        if (foundDates.isNotEmpty() || idx >= 2) return@repeat
-                        delay(1_100L)
                     }
-                }
-            } finally {
-                withContext(Dispatchers.Main) {
-                    tempWv?.let { wv ->
-                        try {
-                            wv.stopLoading()
-                            wv.loadUrl("about:blank")
-                            rootView.removeView(wv)
-                            wv.destroy()
-                        } catch (_: Exception) {
+
+                    delay(2_800L)
+                    val campJs = TwitchScripts.checkTarkovCampaignJs(targetMode, expandMatching = true)
+                    var expanded = false
+                    for (step in 0 until 8) {
+                        val r = evalJson(tempWv, campJs)
+                        if (r?.optBoolean("loggedOut", false) == true) {
+                            loggedOut = true
+                            break
+                        }
+                        absorbCampaignJson(r)
+                        if (r?.optBoolean("expandedJustNow", false) == true) {
+                            expanded = true
+                            delay(1_200L)
+                            val rExp = evalJson(
+                                tempWv,
+                                TwitchScripts.checkTarkovCampaignJs(targetMode, expandMatching = false)
+                            )
+                            absorbCampaignJson(rExp)
+                        }
+                        if (campaignSummaries.isNotEmpty() || foundDates.isNotEmpty() || expanded) {
+                            break
+                        }
+                        withContext(Dispatchers.Main) {
+                            tempWv.evaluateJavascript(TwitchScripts.scrollTwitchContainersJs(2400), null)
+                        }
+                        delay(900L)
+                    }
+                } finally {
+                    withContext(Dispatchers.Main) {
+                        tempWv?.let { wv ->
+                            try {
+                                wv.stopLoading()
+                                wv.loadUrl("about:blank")
+                                rootView.removeView(wv)
+                                wv.destroy()
+                            } catch (_: Exception) {
+                            }
                         }
                     }
-                    binding.btnCheckSchedule.isEnabled = true
-                    binding.btnCheckSchedule.text = "일정 확인"
-                    binding.progressScheduleCheck.visibility = View.GONE
                 }
+            }
+
+            withContext(Dispatchers.Main) {
+                binding.btnCheckSchedule.isEnabled = true
+                binding.btnCheckSchedule.text = "일정 확인"
+                binding.progressScheduleCheck.visibility = View.GONE
             }
 
             if (loggedOut) {

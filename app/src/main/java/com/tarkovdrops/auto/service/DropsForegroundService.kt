@@ -40,6 +40,7 @@ import com.tarkovdrops.auto.ui.MainActivity
 import com.tarkovdrops.auto.webview.BackgroundWebView
 import com.tarkovdrops.auto.webview.ResourceBlocker
 import com.tarkovdrops.auto.webview.TwitchConfig
+import com.tarkovdrops.auto.webview.TwitchGqlClient
 import com.tarkovdrops.auto.webview.TwitchScripts
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -430,7 +431,41 @@ class DropsForegroundService : LifecycleService() {
         }
 
         var result: JSONObject? = null
-        withScanViewport {
+
+        // Stage 0 (Ultra-Fast, ~0.3s, zero WebView): Direct official Twitch GQL ViewerDropsDashboard query
+        val gqlRes = TwitchGqlClient.fetchDropsCampaigns(targetGame)
+        if (gqlRes.authExpired) {
+            result = JSONObject().put("loggedOut", true)
+        } else if (gqlRes.ok && (gqlRes.campaigns.isNotEmpty() || gqlRes.totalCampaignsOnTwitch > 0)) {
+            val activeOnly = gqlRes.campaigns.filter { it.status != "UPCOMING" }
+            val eftCamps = activeOnly.filter { it.gameKey == "eft" }
+            val arenaCamps = activeOnly.filter { it.gameKey == "arena" }
+            val endArr = org.json.JSONArray()
+            for (c in gqlRes.campaigns) {
+                if (c.endAtMs != null) {
+                    endArr.put(Instant.ofEpochMilli(c.endAtMs).toString())
+                }
+            }
+            val eftActive = eftCamps.isNotEmpty()
+            val arenaActive = arenaCamps.isNotEmpty()
+            val isActive = when (targetGame) {
+                TargetGame.EFT_ONLY -> eftActive
+                TargetGame.ARENA_ONLY -> arenaActive
+                TargetGame.BOTH -> eftActive || arenaActive
+            }
+            result = JSONObject().apply {
+                put("loggedOut", false)
+                put("active", isActive)
+                put("eftActive", eftActive)
+                put("arenaActive", arenaActive)
+                put("eftTitle", eftCamps.firstOrNull()?.name ?: "")
+                put("arenaTitle", arenaCamps.firstOrNull()?.name ?: "")
+                put("totalCampaigns", gqlRes.totalCampaignsOnTwitch)
+                put("endTimeTexts", endArr)
+            }
+        }
+
+        if (result == null) withScanViewport {
             var tempWebView: BackgroundWebView? = null
             try {
                 tempWebView = withContext(Dispatchers.Main) {

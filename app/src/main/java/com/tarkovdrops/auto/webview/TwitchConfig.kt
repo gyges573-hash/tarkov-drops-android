@@ -35,13 +35,17 @@ object TwitchConfig {
         return "$www; $mobile"
     }
 
-    fun isLoggedIn(): Boolean {
+    fun authToken(): String? {
         val cookies = combinedTwitchCookies()
-        return cookies.split(";").any { part ->
-            val trimmed = part.trim()
-            trimmed.startsWith("auth-token=") && trimmed.length > "auth-token=".length + 5
-        }
+        return cookies.split(";")
+            .map { it.trim() }
+            .firstOrNull { it.startsWith("auth-token=") }
+            ?.substringAfter("=")
+            ?.trim()
+            ?.takeIf { it.length > 5 }
     }
+
+    fun isLoggedIn(): Boolean = authToken() != null
 
     fun loggedInUsername(): String? {
         val cookies = combinedTwitchCookies()
