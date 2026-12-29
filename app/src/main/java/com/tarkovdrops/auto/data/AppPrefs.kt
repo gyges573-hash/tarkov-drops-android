@@ -52,6 +52,26 @@ class AppPrefs(context: Context) {
         get() = prefs.getLong(KEY_LAST_AUTO_UPDATE_MS, 0L)
         set(value) = prefs.edit().putLong(KEY_LAST_AUTO_UPDATE_MS, value).apply()
 
+    var autoWakeEnabled: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_WAKE_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_AUTO_WAKE_ENABLED, value).apply()
+
+    var knownCampaignEndMs: Long
+        get() = prefs.getLong(KEY_KNOWN_CAMPAIGN_END_MS, 0L)
+        set(value) = prefs.edit().putLong(KEY_KNOWN_CAMPAIGN_END_MS, value).apply()
+
+    var nextAutoWakeMs: Long
+        get() = prefs.getLong(KEY_NEXT_AUTO_WAKE_MS, 0L)
+        set(value) = prefs.edit().putLong(KEY_NEXT_AUTO_WAKE_MS, value).apply()
+
+    var nextAutoWakeReason: String
+        get() = prefs.getString(KEY_NEXT_AUTO_WAKE_REASON, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_NEXT_AUTO_WAKE_REASON, value).apply()
+
+    var completedCampaignSignature: String
+        get() = prefs.getString(KEY_COMPLETED_CAMPAIGN_SIG, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_COMPLETED_CAMPAIGN_SIG, value).apply()
+
     companion object {
         private const val PREFS_NAME = "tarkov_drops_prefs"
         private const val KEY_PREFERRED_STREAMERS = "preferred_streamers"
@@ -63,5 +83,10 @@ class AppPrefs(context: Context) {
         private const val KEY_BSG_LINKED_LABEL = "bsg_linked_label"
         private const val KEY_PERM_INTRO_SHOWN = "perm_intro_shown"
         private const val KEY_LAST_AUTO_UPDATE_MS = "last_auto_update_ms"
+        private const val KEY_AUTO_WAKE_ENABLED = "auto_wake_enabled"
+        private const val KEY_KNOWN_CAMPAIGN_END_MS = "known_campaign_end_ms"
+        private const val KEY_NEXT_AUTO_WAKE_MS = "next_auto_wake_ms"
+        private const val KEY_NEXT_AUTO_WAKE_REASON = "next_auto_wake_reason"
+        private const val KEY_COMPLETED_CAMPAIGN_SIG = "completed_campaign_sig"
     }
 }

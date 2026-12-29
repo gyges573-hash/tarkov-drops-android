@@ -4,6 +4,7 @@ import android.net.Uri
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import java.io.ByteArrayInputStream
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -80,7 +81,9 @@ object ResourceBlocker {
 
     fun shouldBlock(request: WebResourceRequest?, allowPreviewImages: Boolean): WebResourceResponse? {
         val uri: Uri = request?.url ?: return null
-        return if (shouldBlockUrl(uri.toString(), allowPreviewImages)) emptyOkResponse() else null
+        val host = uri.host?.lowercase(Locale.ROOT) ?: return null
+        val path = uri.path?.lowercase(Locale.ROOT) ?: ""
+        return if (shouldBlockHostPath(host, path, allowPreviewImages)) emptyOkResponse() else null
     }
 
     internal fun shouldBlockUrl(rawUrl: String, allowPreviewImages: Boolean): Boolean {
@@ -89,9 +92,16 @@ object ResourceBlocker {
         } catch (_: Exception) {
             return false
         }
-        val host = parsed.host?.lowercase() ?: return false
-        val path = parsed.path?.lowercase() ?: ""
+        val host = parsed.host?.lowercase(Locale.ROOT) ?: return false
+        val path = parsed.path?.lowercase(Locale.ROOT) ?: ""
+        return shouldBlockHostPath(host, path, allowPreviewImages)
+    }
 
+    private fun shouldBlockHostPath(
+        host: String,
+        path: String,
+        allowPreviewImages: Boolean
+    ): Boolean {
         // 1) Block known third-party trackers, ads, extensions, and emote CDNs
         for (h in blockedHostSubstrings) {
             if (host.contains(h)) return true
@@ -145,7 +155,7 @@ object ResourceBlocker {
             "utf-8",
             200,
             "OK",
-            mapOf("Cache-Control" to "public, max-age=86400"),
+            mapOf("Cache-Control" to "no-store"),
             ByteArrayInputStream(emptyBytes)
         )
     }

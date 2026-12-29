@@ -662,10 +662,27 @@
                 </com.google.android.material.textfield.TextInputLayout>
 
                 <com.google.android.material.switchmaterial.SwitchMaterial
-                    android:id="@+id/switchWifiOnly"
+                    android:id="@+id/switchAutoWake"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
+                    android:text="꺼져 있어도 새 드롭스 자동 기상 (예약 실행)"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:id="@+id/tvAutoWakeSchedule"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="4dp"
+                    android:text="다음 자동 기상: 캠페인 종료 시각 감지 후 자동 예약"
+                    android:textColor="@color/text_muted"
+                    android:textSize="11sp" />
+
+                <com.google.android.material.switchmaterial.SwitchMaterial
+                    android:id="@+id/switchWifiOnly"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
                     android:text="Wi-Fi 연결 시에만 방송 재생"
                     android:textColor="@color/text_primary"
                     android:textSize="13sp" />

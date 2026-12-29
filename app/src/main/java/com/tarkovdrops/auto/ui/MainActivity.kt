@@ -31,6 +31,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.tarkovdrops.auto.R
 import com.tarkovdrops.auto.data.AppPrefs
+import com.tarkovdrops.auto.data.CampaignScheduleParser
 import com.tarkovdrops.auto.data.DropsStateRepository
 import com.tarkovdrops.auto.data.DropsStatus
 import com.tarkovdrops.auto.data.ReleaseInfo
@@ -39,6 +40,7 @@ import com.tarkovdrops.auto.data.TargetGame
 import com.tarkovdrops.auto.data.UpdateCheckResult
 import com.tarkovdrops.auto.data.UpdateChecker
 import com.tarkovdrops.auto.databinding.ActivityMainBinding
+import com.tarkovdrops.auto.service.AutoWakeScheduler
 import com.tarkovdrops.auto.service.DropsForegroundService
 import com.tarkovdrops.auto.webview.BackgroundWebView
 import com.tarkovdrops.auto.webview.ResourceBlocker
@@ -50,6 +52,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.json.JSONTokener
 import kotlin.coroutines.resume
@@ -138,6 +141,7 @@ class MainActivity : AppCompatActivity() {
         refreshLoginStatusUi()
         refreshBsgLinkUi()
         refreshPermissionsUi()
+        refreshAutoWakeUi()
 
         if (openedInventoryTab) {
             openedInventoryTab = false
@@ -211,6 +215,20 @@ class MainActivity : AppCompatActivity() {
                 prefs.preferredStreamersRaw = s?.toString() ?: ""
             }
         })
+
+        binding.switchAutoWake.isChecked = prefs.autoWakeEnabled
+        binding.switchAutoWake.setOnCheckedChangeListener { _, isChecked ->
+            prefs.autoWakeEnabled = isChecked
+            if (isChecked) {
+                val wakeMs = AutoWakeScheduler.scheduleSmartNextWake(this)
+                val whenStr = CampaignScheduleParser.formatShortDateTime(wakeMs)
+                DropsStateRepository.log("꺼져 있어도 자동 기상 ON (예약: $whenStr)")
+            } else {
+                AutoWakeScheduler.cancel(this)
+                DropsStateRepository.log("꺼져 있어도 자동 기상 OFF")
+            }
+            refreshAutoWakeUi()
+        }
 
         binding.switchWifiOnly.isChecked = prefs.wifiOnly
         binding.switchWifiOnly.setOnCheckedChangeListener { _, isChecked ->
@@ -665,28 +683,42 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private suspend fun evalJson(webView: WebView, script: String): JSONObject? =
-        withContext(Dispatchers.Main) {
-            val raw = suspendCancellableCoroutine<String?> { cont ->
-                try {
-                    webView.evaluateJavascript(script) { value ->
-                        if (cont.isActive) cont.resume(value)
+    private suspend fun evalJson(webView: WebView, script: String): JSONObject? {
+        val raw = withTimeoutOrNull(10_000L) {
+            withContext(Dispatchers.Main) {
+                suspendCancellableCoroutine<String?> { cont ->
+                    try {
+                        webView.evaluateJavascript(script) { value ->
+                            if (cont.isActive) cont.resume(value)
+                        }
+                    } catch (_: Exception) {
+                        if (cont.isActive) cont.resume(null)
                     }
-                } catch (_: Exception) {
-                    if (cont.isActive) cont.resume(null)
                 }
-            }
-            if (raw.isNullOrBlank() || raw == "null") return@withContext null
-            try {
-                when (val decoded = JSONTokener(raw).nextValue()) {
-                    is JSONObject -> decoded
-                    is String -> JSONObject(decoded)
-                    else -> null
-                }
-            } catch (_: Exception) {
-                null
             }
         }
+        if (raw.isNullOrBlank() || raw == "null") return null
+        return try {
+            when (val decoded = JSONTokener(raw).nextValue()) {
+                is JSONObject -> decoded
+                is String -> JSONObject(decoded)
+                else -> null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun refreshAutoWakeUi() {
+        val summary = AutoWakeScheduler.formatScheduleSummary(prefs)
+        val endMs = prefs.knownCampaignEndMs
+        val endInfo = if (endMs > System.currentTimeMillis()) {
+            " · 현재 캠페인 종료 ${CampaignScheduleParser.formatShortDateTime(endMs)}"
+        } else {
+            ""
+        }
+        binding.tvAutoWakeSchedule.text = "$summary$endInfo"
+    }
 
     private fun refreshBsgLinkUi() {
         if (!TwitchConfig.isLoggedIn()) {
@@ -857,6 +889,7 @@ class MainActivity : AppCompatActivity() {
         if (logsExpanded) {
             renderLogText(status.logs)
         }
+        refreshAutoWakeUi()
 
         if (status.needsLogin) {
             refreshLoginStatusUi()

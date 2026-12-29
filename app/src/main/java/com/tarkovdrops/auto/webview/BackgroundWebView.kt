@@ -31,7 +31,6 @@ class BackgroundWebView @JvmOverloads constructor(
         settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
-            databaseEnabled = true
             mediaPlaybackRequiresUserGesture = false
             if (useDesktopUserAgent) {
                 userAgentString = TwitchConfig.DESKTOP_USER_AGENT
@@ -40,7 +39,7 @@ class BackgroundWebView @JvmOverloads constructor(
             loadWithOverviewMode = true
             javaScriptCanOpenWindowsAutomatically = false
             setSupportMultipleWindows(false)
-            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             cacheMode = WebSettings.LOAD_DEFAULT
             builtInZoomControls = false
             displayZoomControls = false

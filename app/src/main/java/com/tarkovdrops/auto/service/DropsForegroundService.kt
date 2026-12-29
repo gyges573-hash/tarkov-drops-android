@@ -32,6 +32,7 @@ import androidx.lifecycle.lifecycleScope
 import com.tarkovdrops.auto.R
 import com.tarkovdrops.auto.TarkovDropsApp
 import com.tarkovdrops.auto.data.AppPrefs
+import com.tarkovdrops.auto.data.CampaignScheduleParser
 import com.tarkovdrops.auto.data.DropsStateRepository
 import com.tarkovdrops.auto.data.ServiceMode
 import com.tarkovdrops.auto.data.TargetGame
@@ -55,9 +56,11 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.json.JSONTokener
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
 import kotlin.math.abs
 
@@ -95,7 +98,9 @@ class DropsForegroundService : LifecycleService() {
     private val instantSwitchSignal = Channel<Unit>(Channel.CONFLATED)
     private var lastStreamEndedSignalAt: Long = 0L
 
+    @Volatile
     private var currentMode: ServiceMode = ServiceMode.IDLE
+    @Volatile
     private var activeChannel: String? = null
     private var activeChannelGameKey: String = "eft"
     private var preferredBothGameKey: String = "eft"
@@ -103,6 +108,7 @@ class DropsForegroundService : LifecycleService() {
     private var lastVideoHeight: Int = 160
     private var lastChatCollapsed: Boolean = true
     private var stallCount: Int = 0
+    @Volatile
     private var isHealthyStreaming: Boolean = false
     private var currentInventoryIntervalMs: Long = INVENTORY_NORMAL_MS
     private var emptyInventoryChecks: Int = 0
@@ -115,9 +121,13 @@ class DropsForegroundService : LifecycleService() {
     private var pausedNetworkReason: String = ""
     private var lastCheckTimeStr: String = ""
     private var nextCheckTimeStr: String = ""
+    @Volatile
     private var isScanningDom: Boolean = false
-    private val channelCooldowns = mutableMapOf<String, Long>()
-    private val shortTimeFmt = SimpleDateFormat("HH:mm", Locale.KOREA)
+    private var rendererCrashCount: Int = 0
+    private var lastRendererCrashAt: Long = 0L
+    private var overlayMissingLogged: Boolean = false
+    private val channelCooldowns = ConcurrentHashMap<String, Long>()
+    private val shortTimeFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.KOREA)
 
     override fun onCreate() {
         super.onCreate()
@@ -128,11 +138,32 @@ class DropsForegroundService : LifecycleService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
-        when (intent?.action) {
+        val action = intent?.action
+
+        // Always enter foreground promptly for non-stop commands to avoid ForegroundServiceDidNotStartInTimeException
+        if (action != ACTION_STOP) {
+            startForegroundCompat()
+        }
+
+        when (action) {
             ACTION_STOP -> {
-                DropsStateRepository.log("실행 중지")
+                if (prefs.autoWakeEnabled) {
+                    val wakeMs = AutoWakeScheduler.scheduleSmartNextWake(this)
+                    val whenStr = CampaignScheduleParser.formatShortDateTime(wakeMs)
+                    DropsStateRepository.log("실행 중지 (자동 기상 예약: $whenStr)")
+                } else {
+                    AutoWakeScheduler.cancel(this)
+                    DropsStateRepository.log("실행 중지")
+                }
                 stopSelf()
                 return START_NOT_STICKY
+            }
+            ACTION_AUTO_WAKE_CHECK -> {
+                if (currentMode == ServiceMode.WATCHING) {
+                    return START_STICKY
+                }
+                runColdAutoWakeCheck()
+                return START_STICKY
             }
             ACTION_CHECK_INVENTORY -> {
                 when (currentMode) {
@@ -148,7 +179,7 @@ class DropsForegroundService : LifecycleService() {
                     ServiceMode.WATCHING -> {
                         lifecycleScope.launch { checkInventoryNow(manual = true) }
                     }
-                    ServiceMode.IDLE -> Unit
+                    ServiceMode.IDLE -> startUnifiedAutoMode(initialLog = true)
                 }
                 return START_STICKY
             }
@@ -159,6 +190,8 @@ class DropsForegroundService : LifecycleService() {
                         DropsStateRepository.log("채널 수동 전환")
                         findAndOpenTargetChannel()
                     }
+                } else if (currentMode == ServiceMode.IDLE) {
+                    stopSelf()
                 }
                 return START_STICKY
             }
@@ -170,6 +203,8 @@ class DropsForegroundService : LifecycleService() {
                         null
                     )
                     applyOverlayMode()
+                } else if (currentMode == ServiceMode.IDLE) {
+                    stopSelf()
                 }
                 return START_STICKY
             }
@@ -191,17 +226,25 @@ class DropsForegroundService : LifecycleService() {
                             refreshServiceNotification()
                         }
                     }
-                    ServiceMode.IDLE -> Unit
+                    ServiceMode.IDLE -> stopSelf()
                 }
                 return START_STICKY
             }
             ACTION_REFRESH_NETWORK -> {
-                recomputeNetworkState()
-                refreshServiceNotification()
+                if (currentMode == ServiceMode.IDLE) {
+                    stopSelf()
+                } else {
+                    recomputeNetworkState()
+                    refreshServiceNotification()
+                }
                 return START_STICKY
             }
             ACTION_REFRESH_NOTIFICATION -> {
-                refreshServiceNotification()
+                if (currentMode == ServiceMode.IDLE) {
+                    stopSelf()
+                } else {
+                    refreshServiceNotification()
+                }
                 return START_STICKY
             }
             else -> {
@@ -213,13 +256,65 @@ class DropsForegroundService : LifecycleService() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
             lifecycleScope.launch(Dispatchers.Main) {
                 try {
                     watchWebView?.clearCache(false)
                 } catch (_: Exception) {
                 }
             }
+        }
+    }
+
+    /**
+     * Cold wake check triggered by AutoWakeScheduler while the app/service was completely stopped.
+     * Checks if new watchable Drops are available; starts watching if yes, otherwise reschedules and stops immediately (0% idle battery).
+     */
+    private fun runColdAutoWakeCheck() {
+        currentMode = ServiceMode.CHECKING
+        pausedAfterAllDropsCompleted = false
+        completedCampaignSignature = prefs.completedCampaignSignature
+        registerNetworkMonitor()
+        recomputeNetworkState()
+        ensureOverlayContainer()
+        applyOverlayMode()
+
+        DropsStateRepository.log("예약 기상: 새 드롭스 시작 여부 확인 중")
+        DropsStateRepository.update {
+            it.copy(
+                mode = ServiceMode.CHECKING,
+                currentChannel = "예약 확인 중",
+                playerState = "새 드롭스 여부 자동 확인 중",
+                perfStatsText = "영상 OFF · 자동 기상 체크"
+            )
+        }
+        refreshServiceNotification()
+
+        campaignWaitJob?.cancel()
+        campaignWaitJob = lifecycleScope.launch {
+            val (allowed, reason) = isNetworkAllowed()
+            if (!allowed || !TwitchConfig.isLoggedIn()) {
+                DropsStateRepository.log("예약 기상 보류 (${if (!allowed) reason else "로그인 필요"}) -> 재예약")
+                AutoWakeScheduler.scheduleSmartNextWake(this@DropsForegroundService, "재확인 예약")
+                stopSelf()
+                return@launch
+            }
+
+            // First check /drops/campaigns (expands Tarkov accordion to parse exact end dates too)
+            val campOutcome = checkTarkovCampaignNow(
+                manual = false,
+                notifyOnStart = true,
+                allowStartIfAlreadyCompletedSig = false
+            )
+            if (campOutcome == CampaignCheckOutcome.STARTED_WATCHING) {
+                return@launch
+            }
+
+            // No new watchable drops right now -> schedule next alarm and shut down cleanly to save 100% battery
+            val wakeMs = AutoWakeScheduler.scheduleSmartNextWake(this@DropsForegroundService)
+            val whenStr = CampaignScheduleParser.formatShortDateTime(wakeMs)
+            DropsStateRepository.log("새 드롭스 없음 -> 절전 종료 (다음 자동 기상: $whenStr)")
+            stopSelf()
         }
     }
 
@@ -317,7 +412,8 @@ class DropsForegroundService : LifecycleService() {
 
     private suspend fun checkTarkovCampaignNow(
         manual: Boolean,
-        notifyOnStart: Boolean
+        notifyOnStart: Boolean,
+        allowStartIfAlreadyCompletedSig: Boolean = true
     ): CampaignCheckOutcome = campaignMutex.withLock {
         val (allowed, _) = isNetworkAllowed()
         if (!allowed || !TwitchConfig.isLoggedIn()) return@withLock CampaignCheckOutcome.TRANSIENT_ERROR
@@ -335,7 +431,7 @@ class DropsForegroundService : LifecycleService() {
                     ensureOverlayContainer()
                     createManagedWebView(isWatchView = false).apply {
                         setStealthImageBlocking(true)
-                        alpha = 0f
+                        alpha = if (prefs.showPreview) 0.01f else 0.5f
                         overlayContainer?.addView(
                             this,
                             0,
@@ -348,7 +444,7 @@ class DropsForegroundService : LifecycleService() {
                     }
                 }
 
-                val js = TwitchScripts.checkTarkovCampaignJs(targetGame.jsMode)
+                val js = TwitchScripts.checkTarkovCampaignJs(targetGame.jsMode, expandMatching = true)
                 var prevCampaignCount = -1
                 result = pollUntilReady(initialDelayMs = 3_000L, stepMs = 1_500L, maxAttempts = 5) {
                     val r = evalWebViewJson(tempWebView, js)
@@ -379,6 +475,15 @@ class DropsForegroundService : LifecycleService() {
                             if (r2.optBoolean("active", false) || r2.optBoolean("loggedOut", false)) break
                         }
                     }
+                }
+                // If we just clicked a collapsed Tarkov accordion, wait briefly and re-read expanded sub-campaign end dates
+                if (result != null && result!!.optBoolean("expandedJustNow", false)) {
+                    delay(1_300L)
+                    val expandedRes = evalWebViewJson(
+                        tempWebView,
+                        TwitchScripts.checkTarkovCampaignJs(targetGame.jsMode, expandMatching = false)
+                    )
+                    if (expandedRes != null) result = expandedRes
                 }
 
                 // Stage 2 cross-check: if /drops/campaigns missed Tarkov due to virtualized DOM/GQL timing,
@@ -475,6 +580,7 @@ class DropsForegroundService : LifecycleService() {
         val arenaTitle = res.optString("arenaTitle", "")
         val total = res.optInt("totalCampaigns", 0)
         lastCheckTimeStr = formatTimeOffset(0L)
+        recordCampaignEndDates(res)
 
         if (active) {
             val detectedLabel = when {
@@ -490,9 +596,24 @@ class DropsForegroundService : LifecycleService() {
                 arenaTitle.takeIf { it.isNotBlank() && targetGame != TargetGame.EFT_ONLY }?.let { "[아레나] $it" }
             ).joinToString(" / ").ifBlank { "$detectedLabel 드롭스" }
 
+            // During cold auto-wake check, skip restarting if the exact same completed campaign is still running
+            if (!allowStartIfAlreadyCompletedSig && completedCampaignSignature.isNotBlank()) {
+                val sameAsCompleted =
+                    (eftTitle.isNotBlank() && completedCampaignSignature.contains(eftTitle.take(40), ignoreCase = true)) ||
+                        (arenaTitle.isNotBlank() && completedCampaignSignature.contains(arenaTitle.take(40), ignoreCase = true))
+                if (sameAsCompleted) {
+                    DropsStateRepository.log("예약 확인: 이미 완료한 캠페인 유지 중 -> 다음 갱신까지 대기")
+                    return@withLock CampaignCheckOutcome.INACTIVE
+                }
+            }
+
             val campaignKey = "${targetGame.jsMode}:${titleSummary.take(70)}"
             val isNewCampaign = prefs.lastNotifiedCampaignKey != campaignKey
             prefs.lastNotifiedCampaignKey = campaignKey
+            if (isNewCampaign) {
+                prefs.completedCampaignSignature = ""
+                completedCampaignSignature = ""
+            }
 
             DropsStateRepository.log("드롭스 감지: $titleSummary -> 시청 시작")
 
@@ -588,7 +709,29 @@ class DropsForegroundService : LifecycleService() {
     }
 
     private fun formatTimeOffset(offsetMs: Long): String =
-        synchronized(shortTimeFmt) { shortTimeFmt.format(Date(System.currentTimeMillis() + offsetMs)) }
+        shortTimeFmt.format(
+            Instant.ofEpochMilli(System.currentTimeMillis() + offsetMs)
+                .atZone(ZoneId.systemDefault())
+        )
+
+    private fun recordCampaignEndDates(json: JSONObject?) {
+        val arr = json?.optJSONArray("endTimeTexts") ?: return
+        val texts = mutableListOf<String>()
+        for (i in 0 until arr.length()) {
+            val s = arr.optString(i).trim()
+            if (s.isNotEmpty()) texts.add(s)
+        }
+        if (texts.isEmpty()) return
+        val earliestEnd = CampaignScheduleParser.findEarliestFutureEndMs(texts) ?: return
+        if (earliestEnd != prefs.knownCampaignEndMs) {
+            prefs.knownCampaignEndMs = earliestEnd
+            val endStr = CampaignScheduleParser.formatShortDateTime(earliestEnd)
+            DropsStateRepository.log("캠페인 종료 일정 감지: $endStr")
+            if (prefs.autoWakeEnabled) {
+                AutoWakeScheduler.scheduleSmartNextWake(this, "캠페인 갱신 직후")
+            }
+        }
+    }
 
     private fun registerNetworkMonitor() {
         if (networkCallback != null) return
@@ -899,17 +1042,30 @@ class DropsForegroundService : LifecycleService() {
     private inner class WatchJsBridge {
         @JavascriptInterface
         fun onStreamEnded(reason: String?) {
-            val now = System.currentTimeMillis()
-            if (currentMode != ServiceMode.WATCHING || isScanningDom) return
-            if (now - lastStreamEndedSignalAt < 8_000L) return
-            val currentCh = activeChannel ?: return
-            lastStreamEndedSignalAt = now
-            DropsStateRepository.log("방송 종료 즉시 감지 ($currentCh · ${reason ?: "ended"}) -> 다른 방송으로 전환")
-            putOnCooldown(currentCh)
-            activeChannel = null
-            isHealthyStreaming = false
-            instantSwitchSignal.trySend(Unit)
+            // Marshal off JavaBridge background thread onto Main to prevent data races
+            lifecycleScope.launch(Dispatchers.Main) {
+                val now = System.currentTimeMillis()
+                if (currentMode != ServiceMode.WATCHING || isScanningDom) return@launch
+                if (now - lastStreamEndedSignalAt < 8_000L) return@launch
+                val currentCh = activeChannel ?: return@launch
+                lastStreamEndedSignalAt = now
+                DropsStateRepository.log("방송 종료 즉시 감지 ($currentCh · ${reason ?: "ended"}) -> 다른 방송으로 전환")
+                putOnCooldown(currentCh)
+                activeChannel = null
+                isHealthyStreaming = false
+                instantSwitchSignal.trySend(Unit)
+            }
         }
+    }
+
+    private fun isTwitchHost(rawUrl: String?): Boolean {
+        if (rawUrl.isNullOrBlank()) return false
+        val host = try {
+            android.net.Uri.parse(rawUrl).host?.lowercase(Locale.ROOT)
+        } catch (_: Exception) {
+            null
+        } ?: return false
+        return host == "twitch.tv" || host.endsWith(".twitch.tv")
     }
 
     @SuppressLint("JavascriptInterface")
@@ -939,8 +1095,13 @@ class DropsForegroundService : LifecycleService() {
                     view: WebView?,
                     request: WebResourceRequest?
                 ): Boolean {
-                    val scheme = request?.url?.scheme?.lowercase() ?: ""
-                    return scheme != "http" && scheme != "https" && scheme != "about"
+                    val uri = request?.url ?: return true
+                    val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: ""
+                    if (scheme == "about") return false
+                    if (scheme != "http" && scheme != "https") return true
+                    val host = uri.host?.lowercase(Locale.ROOT) ?: return true
+                    // Restrict background WebView top-level navigation to Twitch auth/web domains
+                    return !(host == "twitch.tv" || host.endsWith(".twitch.tv"))
                 }
 
                 override fun onPageStarted(
@@ -949,7 +1110,7 @@ class DropsForegroundService : LifecycleService() {
                     favicon: android.graphics.Bitmap?
                 ) {
                     super.onPageStarted(view, url, favicon)
-                    if (isWatchView && url?.contains("twitch.tv") == true) {
+                    if (isWatchView && isTwitchHost(url)) {
                         view?.evaluateJavascript(
                             TwitchScripts.enforceUltraLightJs(stealthThrottleRaf = !prefs.showPreview),
                             null
@@ -960,7 +1121,7 @@ class DropsForegroundService : LifecycleService() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     CookieManager.getInstance().flush()
-                    if (isWatchView && url?.contains("twitch.tv") == true) {
+                    if (isWatchView && isTwitchHost(url)) {
                         view?.evaluateJavascript(
                             TwitchScripts.enforceUltraLightJs(stealthThrottleRaf = !prefs.showPreview),
                             null
@@ -973,9 +1134,33 @@ class DropsForegroundService : LifecycleService() {
                     detail: RenderProcessGoneDetail?
                 ): Boolean {
                     if (isWatchView && currentMode == ServiceMode.WATCHING) {
-                        DropsStateRepository.log("WebView 렌더러 복구")
-                        lifecycleScope.launch(Dispatchers.Main) {
-                            recoverWatchWebView()
+                        val now = System.currentTimeMillis()
+                        if (now - lastRendererCrashAt > 10 * 60 * 1000L) {
+                            rendererCrashCount = 0
+                        }
+                        lastRendererCrashAt = now
+                        rendererCrashCount += 1
+
+                        if (rendererCrashCount > MAX_RENDERER_RECOVERIES) {
+                            DropsStateRepository.log("WebView 렌더러 반복 종료(${rendererCrashCount}회) -> 안전 중지")
+                            postAlertNotification(
+                                NOTIFICATION_ID_LOGIN,
+                                "시청 엔진 보호 중지",
+                                "기기 메모리 부족으로 WebView가 반복 종료되어 안전하게 중지했습니다."
+                            )
+                            lifecycleScope.launch(Dispatchers.Main) {
+                                stopSelf()
+                            }
+                        } else {
+                            val backoffMs = minOf(30_000L, 2_000L shl (rendererCrashCount - 1))
+                            DropsStateRepository.log("WebView 렌더러 복구 (${rendererCrashCount}/${MAX_RENDERER_RECOVERIES}, ${backoffMs / 1000}초 후)")
+                            lifecycleScope.launch(Dispatchers.Main) {
+                                destroyWatchWebViewOnly()
+                                delay(backoffMs)
+                                if (currentMode == ServiceMode.WATCHING) {
+                                    recoverWatchWebView()
+                                }
+                            }
                         }
                     }
                     return true
@@ -1001,7 +1186,14 @@ class DropsForegroundService : LifecycleService() {
     private fun applyOverlayMode() {
         val wm = windowManager ?: return
         val container = overlayContainer ?: return
-        if (!Settings.canDrawOverlays(this)) return
+        if (!Settings.canDrawOverlays(this)) {
+            if (!overlayMissingLogged && currentMode == ServiceMode.WATCHING) {
+                overlayMissingLogged = true
+                DropsStateRepository.log("경고: '다른 앱 위에 표시' 권한 미허용 · 백그라운드 정지 가능")
+            }
+            return
+        }
+        overlayMissingLogged = false
 
         if (currentMode != ServiceMode.WATCHING && !isScanningDom) {
             try {
@@ -1077,7 +1269,9 @@ class DropsForegroundService : LifecycleService() {
         val cm = connectivityManager ?: return true to ""
         val activeNet = cm.activeNetwork ?: return false to "인터넷 연결 없음"
         val caps = cm.getNetworkCapabilities(activeNet) ?: return false to "네트워크 확인 불가"
-        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+            !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        ) {
             return false to "인터넷 연결 없음"
         }
         if (prefs.wifiOnly && !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
@@ -1558,6 +1752,7 @@ class DropsForegroundService : LifecycleService() {
                     }
                 }
                 val currentSig = campaignTitles.sorted().joinToString("|").ifBlank { prefs.lastNotifiedCampaignKey }
+                recordCampaignEndDates(result)
 
                 if (rawTotal > peakTotalDropCount) {
                     peakTotalDropCount = rawTotal
@@ -1746,6 +1941,7 @@ class DropsForegroundService : LifecycleService() {
         isHealthyStreaming = false
         pausedAfterAllDropsCompleted = true
         completedCampaignSignature = campaignSignature
+        prefs.completedCampaignSignature = campaignSignature
         lastCheckTimeStr = formatTimeOffset(0L)
         nextCheckTimeStr = formatTimeOffset(CAMPAIGN_POLL_INTERVAL_MS)
         applyOverlayMode()
@@ -1756,6 +1952,41 @@ class DropsForegroundService : LifecycleService() {
                 if (readyNames.size > 3) " 외 ${readyNames.size - 3}개" else ""
         } else {
             "현재 수령 대기 중인 드롭스 없음"
+        }
+
+        // If auto-wake is enabled, schedule an OS alarm for next campaign rollover (e.g. 00:03)
+        // and shut down the foreground service cleanly (0% idle battery!)
+        if (prefs.autoWakeEnabled) {
+            val wakeMs = AutoWakeScheduler.scheduleSmartNextWake(this, "다음 드롭스 갱신")
+            val wakeStr = CampaignScheduleParser.formatShortDateTime(wakeMs)
+            DropsStateRepository.log("전체 달성 완료 ($ratioText) -> 절전 종료 (자동 기상 예약: $wakeStr)")
+            DropsStateRepository.update {
+                it.copy(
+                    mode = ServiceMode.IDLE,
+                    currentChannel = "시청 중단 (전체 달성)",
+                    playerState = "전체 달성 완료 · 다음 자동 기상 $wakeStr",
+                    dropProgressText = "받을 수 있는 드롭스를 모두 달성했습니다 ($ratioText)\n$readySummary",
+                    readyToClaimCount = readyNames.size,
+                    readyDropNames = readyNames,
+                    completedDropCount = completed,
+                    totalDropCount = total,
+                    remainingDropCount = 0,
+                    allDropsCompleted = true,
+                    perfStatsText = "앱 절전 종료 · $wakeStr 자동 기상 예약"
+                )
+            }
+            postAlertNotification(
+                NOTIFICATION_ID_CLAIMED,
+                "드롭스 전체 달성 완료 ($ratioText) · 시청 중단",
+                if (readyNames.isNotEmpty()) {
+                    "수령 대기 ${readyNames.size}개를 받아주세요 · $wakeStr 에 자동으로 다시 켜져 새 드롭스를 확인합니다."
+                } else {
+                    "시청을 중단했습니다 · $wakeStr 에 자동으로 다시 켜져 새 드롭스를 확인합니다."
+                },
+                openInventoryPopup = true
+            )
+            stopSelf()
+            return
         }
 
         DropsStateRepository.log("전체 달성 완료 ($ratioText) -> 시청 중단 · 새 드롭스 대기 전환")
@@ -1999,13 +2230,14 @@ class DropsForegroundService : LifecycleService() {
     }
 
     private fun putOnCooldown(channel: String) {
-        channelCooldowns[channel.lowercase()] = System.currentTimeMillis() + CHANNEL_COOLDOWN_MS
+        channelCooldowns[channel.lowercase(Locale.ROOT)] = System.currentTimeMillis() + CHANNEL_COOLDOWN_MS
     }
 
     private fun isOnCooldown(channel: String, now: Long): Boolean {
-        val until = channelCooldowns[channel.lowercase()] ?: return false
+        val key = channel.lowercase(Locale.ROOT)
+        val until = channelCooldowns[key] ?: return false
         if (now >= until) {
-            channelCooldowns.remove(channel.lowercase())
+            channelCooldowns.remove(key)
             return false
         }
         return true
@@ -2022,27 +2254,29 @@ class DropsForegroundService : LifecycleService() {
 
     private suspend fun evalWebViewJson(webView: WebView?, script: String): JSONObject? {
         if (webView == null) return null
-        return withContext(Dispatchers.Main) {
-            val raw = suspendCancellableCoroutine<String?> { cont ->
-                try {
-                    webView.evaluateJavascript(script) { value ->
-                        if (cont.isActive) cont.resume(value)
+        val raw = withTimeoutOrNull(EVAL_JS_TIMEOUT_MS) {
+            withContext(Dispatchers.Main) {
+                suspendCancellableCoroutine<String?> { cont ->
+                    try {
+                        webView.evaluateJavascript(script) { value ->
+                            if (cont.isActive) cont.resume(value)
+                        }
+                    } catch (_: Exception) {
+                        if (cont.isActive) cont.resume(null)
                     }
-                } catch (_: Exception) {
-                    if (cont.isActive) cont.resume(null)
                 }
             }
-            if (raw.isNullOrBlank() || raw == "null") return@withContext null
-            try {
-                val decoded = JSONTokener(raw).nextValue()
-                when (decoded) {
-                    is JSONObject -> decoded
-                    is String -> JSONObject(decoded)
-                    else -> null
-                }
-            } catch (_: Exception) {
-                null
+        }
+        if (raw.isNullOrBlank() || raw == "null") return null
+        return try {
+            val decoded = JSONTokener(raw).nextValue()
+            when (decoded) {
+                is JSONObject -> decoded
+                is String -> JSONObject(decoded)
+                else -> null
             }
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -2073,13 +2307,18 @@ class DropsForegroundService : LifecycleService() {
         } catch (_: Exception) {
         }
 
+        val keepCompletedSummary = pausedAfterAllDropsCompleted && prefs.autoWakeEnabled
         DropsStateRepository.update {
-            it.copy(
-                mode = ServiceMode.IDLE,
-                currentChannel = "-",
-                playerState = "대기 중",
-                perfStatsText = "-"
-            )
+            if (keepCompletedSummary) {
+                it.copy(mode = ServiceMode.IDLE)
+            } else {
+                it.copy(
+                    mode = ServiceMode.IDLE,
+                    currentChannel = "-",
+                    playerState = "대기 중",
+                    perfStatsText = "-"
+                )
+            }
         }
 
         super.onDestroy()
@@ -2088,12 +2327,16 @@ class DropsForegroundService : LifecycleService() {
     companion object {
         const val ACTION_START = "com.tarkovdrops.auto.ACTION_START"
         const val ACTION_STOP = "com.tarkovdrops.auto.ACTION_STOP"
+        const val ACTION_AUTO_WAKE_CHECK = "com.tarkovdrops.auto.ACTION_AUTO_WAKE_CHECK"
         const val ACTION_CHECK_INVENTORY = "com.tarkovdrops.auto.ACTION_CHECK_INVENTORY"
         const val ACTION_SWITCH_CHANNEL = "com.tarkovdrops.auto.ACTION_SWITCH_CHANNEL"
         const val ACTION_UPDATE_PREVIEW = "com.tarkovdrops.auto.ACTION_UPDATE_PREVIEW"
         const val ACTION_UPDATE_TARGET_GAME = "com.tarkovdrops.auto.ACTION_UPDATE_TARGET_GAME"
         const val ACTION_REFRESH_NETWORK = "com.tarkovdrops.auto.ACTION_REFRESH_NETWORK"
         const val ACTION_REFRESH_NOTIFICATION = "com.tarkovdrops.auto.ACTION_REFRESH_NOTIFICATION"
+
+        private const val EVAL_JS_TIMEOUT_MS = 12_000L
+        private const val MAX_RENDERER_RECOVERIES = 5
 
         private const val NOTIFICATION_ID_SERVICE = 1001
         private const val NOTIFICATION_ID_CLAIMED = 1002

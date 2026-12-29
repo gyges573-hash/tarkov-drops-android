@@ -43,19 +43,23 @@ object TwitchScripts {
                 const u = String(url || '');
                 if (u.includes('irc-ws.chat.twitch.tv')) {
                   window.__tarkovBlockedChatWs = (window.__tarkovBlockedChatWs || 0) + 1;
-                  return {
-                    url: u,
-                    readyState: 3,
-                    bufferedAmount: 0,
-                    protocol: '',
-                    extensions: '',
-                    binaryType: 'blob',
-                    send: function() {},
-                    close: function() {},
-                    addEventListener: function() {},
-                    removeEventListener: function() {},
-                    dispatchEvent: function() { return false; }
-                  };
+                  const stub = Object.create(NativeWS.prototype);
+                  try {
+                    Object.defineProperties(stub, {
+                      url: { value: u },
+                      readyState: { value: NativeWS.CLOSED },
+                      bufferedAmount: { value: 0 },
+                      protocol: { value: '' },
+                      extensions: { value: '' },
+                      binaryType: { value: 'blob', writable: true }
+                    });
+                  } catch (e) {}
+                  stub.send = function() {};
+                  stub.close = function() {};
+                  stub.addEventListener = function() {};
+                  stub.removeEventListener = function() {};
+                  stub.dispatchEvent = function() { return false; };
+                  return stub;
                 }
                 return protocols !== undefined ? new NativeWS(url, protocols) : new NativeWS(url);
               };
@@ -68,24 +72,42 @@ object TwitchScripts {
             }
           } catch (e) {}
 
-          // 2) Throttle requestAnimationFrame from 60fps -> 5fps in stealth mode (12x fewer JS ticks, safe for IVS player watchdogs)
+          // 2) Throttle requestAnimationFrame from 60fps -> 5fps in stealth mode with isolated ID map
           try {
             window.__tarkovStealthRaf = $stealthThrottleRaf;
             if (!window.__tarkovRafPatched && typeof window.requestAnimationFrame === 'function') {
               window.__tarkovRafPatched = true;
               const nativeRaf = window.requestAnimationFrame.bind(window);
               const nativeCancel = window.cancelAnimationFrame.bind(window);
+              const rafMap = new Map();
+              let nextSyntheticId = 1000000;
               window.requestAnimationFrame = function(cb) {
                 if (window.__tarkovStealthRaf) {
-                  return setTimeout(() => {
+                  const id = ++nextSyntheticId;
+                  const tid = setTimeout(() => {
+                    rafMap.delete(id);
                     try { cb(performance.now()); } catch (e) {}
                   }, 200);
+                  rafMap.set(id, { kind: 'timeout', handle: tid });
+                  return id;
                 }
-                return nativeRaf(cb);
+                const id = ++nextSyntheticId;
+                const nid = nativeRaf((ts) => {
+                  rafMap.delete(id);
+                  try { cb(ts); } catch (e) {}
+                });
+                rafMap.set(id, { kind: 'raf', handle: nid });
+                return id;
               };
               window.cancelAnimationFrame = function(id) {
-                clearTimeout(id);
-                try { nativeCancel(id); } catch (e) {}
+                const entry = rafMap.get(id);
+                if (!entry) return;
+                rafMap.delete(id);
+                if (entry.kind === 'timeout') {
+                  clearTimeout(entry.handle);
+                } else {
+                  try { nativeCancel(entry.handle); } catch (e) {}
+                }
               };
             }
           } catch (e) {}
@@ -139,9 +161,18 @@ object TwitchScripts {
             document.querySelectorAll('video, audio').forEach(lockMedia);
 
             if (!window.__tarkovMediaObserver && document.documentElement) {
+              window.__tarkovLastPath = location.pathname;
+              let lastOfflineCheckAt = 0;
               const notifyOfflineIfDetected = () => {
                 try {
+                  if (location.pathname !== window.__tarkovLastPath) {
+                    window.__tarkovLastPath = location.pathname;
+                    window.__tarkovOfflineNotified = false;
+                  }
                   if (window.__tarkovOfflineNotified) return;
+                  const nowTs = Date.now();
+                  if (nowTs - lastOfflineCheckAt < 900) return;
+                  lastOfflineCheckAt = nowTs;
                   if (document.querySelector('.channel-status-info--offline, [data-a-target="home-offline-carousel"]')) {
                     window.__tarkovOfflineNotified = true;
                     if (window.TarkovBridge && typeof window.TarkovBridge.onStreamEnded === 'function') {
@@ -156,7 +187,7 @@ object TwitchScripts {
                     if (node.nodeType !== 1) continue;
                     if (node.tagName === 'VIDEO' || node.tagName === 'AUDIO') {
                       lockMedia(node);
-                    } else if (node.querySelectorAll) {
+                    } else if (node.querySelectorAll && node.childElementCount > 0) {
                       const medias = node.querySelectorAll('video, audio');
                       if (medias.length) medias.forEach(lockMedia);
                     }
@@ -167,6 +198,11 @@ object TwitchScripts {
               obs.observe(document.documentElement, { childList: true, subtree: true });
               window.__tarkovMediaObserver = obs;
               notifyOfflineIfDetected();
+            } else {
+              if (location.pathname !== window.__tarkovLastPath) {
+                window.__tarkovLastPath = location.pathname;
+                window.__tarkovOfflineNotified = false;
+              }
             }
           } catch (e) {}
 
@@ -194,9 +230,11 @@ object TwitchScripts {
      * Inspects live stream health, checks whether streamer is playing the target game
      * ('eft', 'arena', or 'both'), keeps chat collapsed, and enforces 160p quality.
      */
-    fun checkStreamHealthJs(targetMode: String): String = """
+    fun checkStreamHealthJs(targetMode: String): String {
+        val safeMode = org.json.JSONObject.quote(targetMode)
+        return """
         (function() {
-          const targetMode = '$targetMode';
+          const targetMode = $safeMode;
           $CLASSIFY_GAME_FN
           const result = {
             url: location.href,
@@ -354,6 +392,7 @@ object TwitchScripts {
           return JSON.stringify(result);
         })();
     """.trimIndent()
+    }
 
     /**
      * Scrolls Twitch's real scroll containers (SimpleBar / root-scroller) instead of window,
@@ -481,9 +520,11 @@ object TwitchScripts {
      * matching targetMode. Reports watch-time progress and 100%-completed drops ready to claim
      * directly in Twitch (without attempting automated WebView claiming).
      */
-    fun scanInventoryJs(targetMode: String): String = """
+    fun scanInventoryJs(targetMode: String): String {
+        val safeMode = org.json.JSONObject.quote(targetMode)
+        return """
         (function() {
-          const targetMode = '$targetMode';
+          const targetMode = $safeMode;
           $CLASSIFY_GAME_FN
           const out = {
             url: location.href,
@@ -502,6 +543,7 @@ object TwitchScripts {
             claimedDrops: [],
             inProgressDrops: [],
             campaignTitles: [],
+            endTimeTexts: [],
             progressSummaries: []
           };
 
@@ -635,6 +677,12 @@ object TwitchScripts {
               const firstLine = normText((cText.split('\n').map(x => x.trim()).filter(Boolean)[0]) || '');
               if (firstLine && firstLine.length <= 90) {
                 out.campaignTitles.push(gameTag + ' ' + firstLine);
+              }
+              const dateLines = cText.split('\n').map(x => normText(x)).filter(line =>
+                /종료\s*날짜|ends|gmt[+-]|\d{1,2}\s*월\s*\d{1,2}\s*일.*(?:오전|오후)/i.test(line) && line.length <= 120
+              );
+              for (const dl of dateLines.slice(0, 3)) {
+                out.endTimeTexts.push(dl);
               }
 
               if (/연결|connect/i.test(cText) && /계정|account|게임\s*계정/i.test(cText)) {
@@ -849,14 +897,19 @@ object TwitchScripts {
           return JSON.stringify(out);
         })();
     """.trimIndent()
+    }
 
     /**
      * Scans https://www.twitch.tv/drops/campaigns to detect whether Escape from Tarkov
      * and/or Escape from Tarkov: Arena official Drops campaigns are active.
+     * Also clicks matching collapsed campaign accordions to extract exact sub-campaign end dates.
      */
-    fun checkTarkovCampaignJs(targetMode: String): String = """
+    fun checkTarkovCampaignJs(targetMode: String, expandMatching: Boolean = true): String {
+        val safeMode = org.json.JSONObject.quote(targetMode)
+        return """
         (function() {
-          const targetMode = '$targetMode';
+          const targetMode = $safeMode;
+          const expandMatching = $expandMatching;
           $CLASSIFY_GAME_FN
           const out = {
             url: location.href,
@@ -866,6 +919,8 @@ object TwitchScripts {
             arenaActive: false,
             eftTitle: '',
             arenaTitle: '',
+            expandedJustNow: false,
+            endTimeTexts: [],
             totalCampaigns: 0
           };
 
@@ -883,6 +938,18 @@ object TwitchScripts {
             const accordions = Array.from(main.querySelectorAll('button[aria-expanded], .accordion-header, [data-test-selector*="DropsCampaign"], a[href*="escape-from-tarkov"]'));
             out.totalCampaigns = accordions.length;
 
+            const collectDates = (rawTxt) => {
+              const lines = (rawTxt || '').split('\n').map(s => s.replace(/\s+/g, ' ').trim());
+              for (const line of lines) {
+                if (line.length > 140) continue;
+                if (/\d{1,2}\s*월\s*\d{1,2}\s*일.*(?:오전|오후)|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec).*(?:am|pm)/i.test(line)) {
+                  if (out.endTimeTexts.indexOf(line) === -1 && out.endTimeTexts.length < 16) {
+                    out.endTimeTexts.push(line);
+                  }
+                }
+              }
+            };
+
             const inspectText = (href, txt) => {
               const g = classifyGame(href, txt);
               if (g === 'arena' && !out.arenaActive) {
@@ -892,12 +959,30 @@ object TwitchScripts {
                 out.eftActive = true;
                 out.eftTitle = (txt || 'Escape from Tarkov').slice(0, 110);
               }
+              return g;
             };
 
             for (const el of accordions) {
               const href = el.getAttribute ? (el.getAttribute('href') || '') : '';
-              const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
-              if (href || txt) inspectText(href, txt);
+              const rawTxt = el.innerText || '';
+              const txt = rawTxt.replace(/\s+/g, ' ').trim();
+              if (!href && !txt) continue;
+              const g = inspectText(href, txt);
+              if (matchesMode(g, targetMode)) {
+                collectDates(rawTxt);
+                // Click collapsed accordion to reveal individual sub-campaign end dates (e.g. day 2 ends 23:59)
+                if (expandMatching && el.getAttribute && el.getAttribute('aria-expanded') === 'false') {
+                  try {
+                    el.click();
+                    out.expandedJustNow = true;
+                  } catch (e) {}
+                }
+                const panelRoot = el.closest ? (el.closest('div.accordion-header') || el.parentElement) : el.parentElement;
+                const container = panelRoot && panelRoot.parentElement ? panelRoot.parentElement : panelRoot;
+                if (container && (container.innerText || '').length < 10000) {
+                  collectDates(container.innerText || '');
+                }
+              }
             }
 
             if (!out.eftActive && !out.arenaActive) {
@@ -906,7 +991,8 @@ object TwitchScripts {
                 const href = el.getAttribute ? (el.getAttribute('href') || '') : '';
                 const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
                 if (href.includes('escape-from-tarkov') || (txt.length >= 6 && txt.length <= 160)) {
-                  inspectText(href, txt);
+                  const g = inspectText(href, txt);
+                  if (matchesMode(g, targetMode)) collectDates(txt);
                 }
               }
             }
@@ -923,6 +1009,7 @@ object TwitchScripts {
           return JSON.stringify(out);
         })();
     """.trimIndent()
+    }
 
     /**
      * Scans https://www.twitch.tv/settings/connections to verify whether
