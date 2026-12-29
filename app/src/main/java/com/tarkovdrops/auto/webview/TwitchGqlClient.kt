@@ -210,23 +210,43 @@ object TwitchGqlClient {
     }
 
     /**
-     * Resolves live channel IDs currently streaming Escape from Tarkov / Arena in 1 single GQL request (~50ms).
+     * Resolves live channel IDs currently streaming Escape from Tarkov / Arena in chunked 8-alias
+     * GQL requests (Twitch GQL silently rejects >10 user aliases per single HTTP request).
      */
     private fun fetchLiveTargetChannelIds(
         logins: List<String>,
         targetGame: TargetGame
     ): List<Pair<String, String>> {
         if (logins.isEmpty()) return emptyList()
-        val sb = StringBuilder("query { ")
-        logins.forEachIndexed { idx, login ->
-            sb.append("u").append(idx)
-                .append(": user(login: \"").append(login).append("\") { id stream { id game { slug displayName } } } ")
+        val found = mutableListOf<Pair<String, String>>()
+        val seenIds = mutableSetOf<String>()
+        val seenGames = mutableSetOf<String>()
+
+        for (chunk in logins.chunked(8).take(3)) {
+            val sb = StringBuilder("query { ")
+            chunk.forEachIndexed { idx, login ->
+                sb.append("u").append(idx)
+                    .append(": user(login: \"").append(login).append("\") { id stream { id game { slug displayName } } } ")
+            }
+            sb.append("}")
+            val body = JSONArray().put(JSONObject().put("query", sb.toString())).toString()
+            val (code, resp) = postGql(body, oauthToken = null)
+            if (resp != null && code in 200..299) {
+                for (pair in parseLiveChannelsBatch(resp, targetGame)) {
+                    if (seenIds.add(pair.first)) {
+                        found.add(pair)
+                        seenGames.add(pair.second)
+                    }
+                }
+            }
+            val enough = when (targetGame) {
+                TargetGame.EFT_ONLY -> seenGames.contains("eft") && found.size >= 2
+                TargetGame.ARENA_ONLY -> seenGames.contains("arena") && found.size >= 2
+                TargetGame.BOTH -> seenGames.contains("eft") && seenGames.contains("arena")
+            }
+            if (enough) break
         }
-        sb.append("}")
-        val body = JSONArray().put(JSONObject().put("query", sb.toString())).toString()
-        val (code, resp) = postGql(body, oauthToken = null)
-        if (resp == null || code !in 200..299) return emptyList()
-        return parseLiveChannelsBatch(resp, targetGame)
+        return found
     }
 
     internal fun parseLiveChannelsBatch(
