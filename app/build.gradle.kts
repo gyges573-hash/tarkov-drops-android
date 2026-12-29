@@ -20,8 +20,8 @@ android {
         applicationId = "com.tarkovdrops.auto"
         minSdk = 26
         targetSdk = 34
-        versionCode = 32
-        versionName = "3.8.7"
+        versionCode = 33
+        versionName = "3.8.8"
         resourceConfigurations += listOf("ko", "en")
     }
 

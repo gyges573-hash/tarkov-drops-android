@@ -432,8 +432,12 @@ class DropsForegroundService : LifecycleService() {
 
         var result: JSONObject? = null
 
-        // Stage 0 (Ultra-Fast, ~0.3s, zero WebView): Direct official Twitch GQL ViewerDropsDashboard query
-        val gqlRes = TwitchGqlClient.fetchDropsCampaigns(targetGame)
+        // Stage 0 (Ultra-Fast, ~0.1~0.3s, zero WebView): Direct official Twitch GQL query
+        val extraLogins = buildList {
+            addAll(prefs.preferredStreamersList())
+            activeChannel?.let { add(it) }
+        }
+        val gqlRes = TwitchGqlClient.fetchDropsCampaigns(targetGame, extraLogins = extraLogins)
         if (gqlRes.authExpired) {
             result = JSONObject().put("loggedOut", true)
         } else if (gqlRes.ok && (gqlRes.campaigns.isNotEmpty() || gqlRes.totalCampaignsOnTwitch > 0)) {

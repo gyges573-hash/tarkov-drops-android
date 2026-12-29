@@ -3,6 +3,7 @@ package com.tarkovdrops.auto.webview
 import com.tarkovdrops.auto.data.TargetGame
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.Instant
@@ -68,13 +69,66 @@ class TwitchGqlClientTest {
         assertFalse(result.authExpired)
         assertEquals(5, result.totalCampaignsOnTwitch)
         assertEquals(3, result.campaigns.size)
-        // Sorted by earliest endAtMs first
         assertEquals("Winter Drops 26/27 day 2", result.campaigns[0].name)
         assertEquals("eft", result.campaigns[0].gameKey)
         assertEquals("Winter 26/27 Sub Reward", result.campaigns[1].name)
         assertEquals("Arena Winter Drops", result.campaigns[2].name)
         assertEquals("arena", result.campaigns[2].gameKey)
         assertEquals("UPCOMING", result.campaigns[2].status)
+    }
+
+    @Test
+    fun parsesLiveAvailableDropsBatchResponse() {
+        val nowMs = Instant.parse("2026-12-29T08:00:00Z").toEpochMilli()
+        val json = """
+            [{
+              "data": {
+                "channel": {
+                  "id": "106013742",
+                  "viewerDropCampaigns": [
+                    {
+                      "id": "a4acf14d",
+                      "name": "Winter 26/27 Sub Reward",
+                      "game": { "id": "491931", "name": "Escape from Tarkov" },
+                      "endAt": "2027-01-05T14:59:59.999Z",
+                      "timeBasedDrops": [
+                        { "id": "d1", "name": "Subscription Drops", "startAt": "2026-12-27T15:00:00Z", "endAt": "2027-01-05T14:59:59.999Z" },
+                        { "id": "d2", "name": "Quest Drops", "startAt": "2026-12-27T15:00:00Z", "endAt": "2027-01-05T14:59:59.999Z" }
+                      ]
+                    }
+                  ]
+                }
+              }
+            }]
+        """.trimIndent()
+
+        val result = TwitchGqlClient.parseAvailableDropsBatchResponse(json, TargetGame.BOTH, nowMs)
+        assertTrue(result.ok)
+        assertEquals(1, result.campaigns.size)
+        val c = result.campaigns[0]
+        assertEquals("eft", c.gameKey)
+        assertEquals("Winter 26/27 Sub Reward", c.name)
+        assertEquals(2, c.dropCount)
+        assertNotNull(c.startAtMs)
+        assertNotNull(c.endAtMs)
+    }
+
+    @Test
+    fun parsesLiveChannelBatchAndPrioritizesDistinctGames() {
+        val json = """
+            [{
+              "data": {
+                "u0": { "id": "106013742", "stream": { "id": "1", "game": { "slug": "escape-from-tarkov", "displayName": "Escape from Tarkov" } } },
+                "u1": { "id": "999", "stream": null },
+                "u2": { "id": "222", "stream": { "id": "2", "game": { "slug": "escape-from-tarkov-arena", "displayName": "Escape from Tarkov: Arena" } } }
+              }
+            }]
+        """.trimIndent()
+
+        val channels = TwitchGqlClient.parseLiveChannelsBatch(json, TargetGame.BOTH)
+        assertEquals(2, channels.size)
+        assertEquals("106013742" to "eft", channels[0])
+        assertEquals("222" to "arena", channels[1])
     }
 
     @Test

@@ -745,15 +745,24 @@ class MainActivity : AppCompatActivity() {
             var totalSeenCampaigns = 0
             var loggedOut = false
 
-            // Stage 1 (Instant, ~0.3s, zero WebView): Direct official Twitch GQL ViewerDropsDashboard query
-            val gqlRes = TwitchGqlClient.fetchDropsCampaigns(targetGame)
+            // Stage 1 (Instant, ~0.1~0.3s, zero WebView): Direct official Twitch GQL query
+            val extraLogins = buildList {
+                addAll(prefs.preferredStreamersList())
+                val curCh = DropsStateRepository.state.value.currentChannel
+                    .substringAfter("] ", "")
+                    .trim()
+                if (curCh.isNotBlank() && !curCh.contains(" ")) add(curCh)
+            }
+            val gqlRes = TwitchGqlClient.fetchDropsCampaigns(targetGame, extraLogins = extraLogins)
+            val gqlDiag = gqlRes.diagnostic
             if (gqlRes.authExpired) {
                 loggedOut = true
             } else if (gqlRes.ok) {
-                totalSeenCampaigns = gqlRes.totalCampaignsOnTwitch
+                totalSeenCampaigns = maxOf(gqlRes.totalCampaignsOnTwitch, gqlRes.liveChannelsChecked)
                 for (c in gqlRes.campaigns) {
                     val gTag = if (c.gameKey == "arena") "[아레나]" else "[본편]"
                     val statusTag = if (c.status == "UPCOMING") " (예정)" else ""
+                    val dropTag = if (c.dropCount > 0) " · 보상 ${c.dropCount}개" else ""
                     val rangeText = when {
                         c.startAtMs != null && c.endAtMs != null ->
                             "${CampaignScheduleParser.formatShortDateTime(c.startAtMs)} ~ ${CampaignScheduleParser.formatShortDateTime(c.endAtMs)}"
@@ -761,7 +770,7 @@ class MainActivity : AppCompatActivity() {
                             "${CampaignScheduleParser.formatShortDateTime(c.endAtMs)}까지"
                         else -> ""
                     }
-                    val line = "$gTag ${c.name}$statusTag" + if (rangeText.isNotBlank()) " · $rangeText" else ""
+                    val line = "$gTag ${c.name}$statusTag$dropTag" + if (rangeText.isNotBlank()) "\n   $rangeText" else ""
                     if (!campaignSummaries.contains(line)) campaignSummaries.add(line)
                     if (c.endAtMs != null) {
                         foundDates.add(java.time.Instant.ofEpochMilli(c.endAtMs).toString())
@@ -938,10 +947,11 @@ class MainActivity : AppCompatActivity() {
                     .setPositiveButton("확인", null)
                     .show()
             } else {
-                val info = if (totalSeenCampaigns > 0) {
-                    "트위치 캠페인 ${totalSeenCampaigns}개 조회됨 · 현재 [${prefs.targetGame.shortBadge}] 일정 없음 (다음 자동 기상 $wakeStr)"
+                val diagTag = if (gqlDiag.isNotBlank()) " [$gqlDiag]" else ""
+                val info = if (totalSeenCampaigns > 0 || gqlRes.ok) {
+                    "현재 진행 중인 [${prefs.targetGame.shortBadge}] 드롭스 없음 · 다음 자동 기상 $wakeStr"
                 } else {
-                    "트위치 응답 지연 · 다음 자동 기상($wakeStr)에 다시 확인합니다"
+                    "트위치 응답 지연$diagTag · 다음 자동 기상($wakeStr)에 다시 확인합니다"
                 }
                 DropsStateRepository.log("일정 확인: $info")
                 Toast.makeText(this@MainActivity, info, Toast.LENGTH_LONG).show()
