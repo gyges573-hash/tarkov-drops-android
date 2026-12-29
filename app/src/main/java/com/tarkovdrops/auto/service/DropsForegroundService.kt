@@ -596,15 +596,69 @@ class DropsForegroundService : LifecycleService() {
                 arenaTitle.takeIf { it.isNotBlank() && targetGame != TargetGame.EFT_ONLY }?.let { "[아레나] $it" }
             ).joinToString(" / ").ifBlank { "$detectedLabel 드롭스" }
 
-            // During cold auto-wake check, skip restarting if the exact same completed campaign is still running
+            // During cold auto-wake check, skip restarting only if we are STILL before the completed campaign's end time
+            // AND /drops/inventory has 0 uncompleted drops left. Once the completed campaign end time has passed (e.g. Day 3 00:03),
+            // allow immediate start!
             if (!allowStartIfAlreadyCompletedSig && completedCampaignSignature.isNotBlank()) {
+                val now = System.currentTimeMillis()
+                val completedEnd = prefs.completedCampaignEndMs
+                val stillInsideCompletedWindow = completedEnd > now + 60_000L
                 val sameAsCompleted =
                     (eftTitle.isNotBlank() && completedCampaignSignature.contains(eftTitle.take(40), ignoreCase = true)) ||
                         (arenaTitle.isNotBlank() && completedCampaignSignature.contains(arenaTitle.take(40), ignoreCase = true))
-                if (sameAsCompleted) {
-                    DropsStateRepository.log("예약 확인: 이미 완료한 캠페인 유지 중 -> 다음 갱신까지 대기")
-                    return@withLock CampaignCheckOutcome.INACTIVE
+                if (stillInsideCompletedWindow || (completedEnd == 0L && sameAsCompleted)) {
+                    // Verify via inventory whether any new watchable drop actually appeared
+                    var hasNewInProgress = false
+                    withScanViewport {
+                        var invWv: BackgroundWebView? = null
+                        try {
+                            invWv = withContext(Dispatchers.Main) {
+                                ensureOverlayContainer()
+                                createManagedWebView(isWatchView = false).apply {
+                                    setStealthImageBlocking(true)
+                                    alpha = if (prefs.showPreview) 0.01f else 0.5f
+                                    overlayContainer?.addView(
+                                        this,
+                                        0,
+                                        FrameLayout.LayoutParams(
+                                            ViewGroup.LayoutParams.MATCH_PARENT,
+                                            ViewGroup.LayoutParams.MATCH_PARENT
+                                        )
+                                    )
+                                    loadUrl(TwitchConfig.TWITCH_INVENTORY_URL)
+                                }
+                            }
+                            val invJs = TwitchScripts.scanInventoryJs(targetGame.jsMode)
+                            val invRes = pollUntilReady(initialDelayMs = 3_500L, stepMs = 1_500L, maxAttempts = 4) {
+                                val r = evalWebViewJson(invWv, invJs)
+                                val ready = r != null && (r.optBoolean("targetFound", false) || r.optBoolean("loggedOut", false))
+                                r to ready
+                            }
+                            recordCampaignEndDates(invRes)
+                            hasNewInProgress = (invRes?.optInt("inProgressDropCount", 0) ?: 0) > 0
+                        } finally {
+                            withContext(Dispatchers.Main) {
+                                invWv?.let { wv ->
+                                    try {
+                                        wv.stopLoading()
+                                        wv.loadUrl("about:blank")
+                                        overlayContainer?.removeView(wv)
+                                        wv.destroy()
+                                    } catch (_: Exception) {
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!hasNewInProgress) {
+                        DropsStateRepository.log("예약 확인: 이미 완료한 캠페인 기간 유지 중 -> 다음 갱신까지 절전 대기")
+                        return@withLock CampaignCheckOutcome.INACTIVE
+                    }
                 }
+                // Rollover passed or new watchable drop found -> clear completed lock!
+                prefs.completedCampaignSignature = ""
+                prefs.completedCampaignEndMs = 0L
+                completedCampaignSignature = ""
             }
 
             val campaignKey = "${targetGame.jsMode}:${titleSummary.take(70)}"
@@ -723,13 +777,33 @@ class DropsForegroundService : LifecycleService() {
         }
         if (texts.isEmpty()) return
         val earliestEnd = CampaignScheduleParser.findEarliestFutureEndMs(texts) ?: return
-        if (earliestEnd != prefs.knownCampaignEndMs) {
+        val prevEnd = prefs.knownCampaignEndMs
+        if (kotlin.math.abs(earliestEnd - prevEnd) > 2 * 60 * 1000L) {
             prefs.knownCampaignEndMs = earliestEnd
             val endStr = CampaignScheduleParser.formatShortDateTime(earliestEnd)
-            DropsStateRepository.log("캠페인 종료 일정 감지: $endStr")
-            if (prefs.autoWakeEnabled) {
+            val wakeMs = if (prefs.autoWakeEnabled) {
                 AutoWakeScheduler.scheduleSmartNextWake(this, "캠페인 갱신 직후")
+            } else {
+                0L
             }
+            val wakeStr = if (wakeMs > 0L) CampaignScheduleParser.formatShortDateTime(wakeMs) else ""
+            DropsStateRepository.log(
+                if (wakeStr.isNotBlank()) {
+                    "드롭스 일정 감지: ${endStr}까지 자동 시청 (다음 자동 기상: $wakeStr)"
+                } else {
+                    "드롭스 일정 감지: ${endStr}까지 자동 시청"
+                }
+            )
+            postAlertNotification(
+                NOTIFICATION_ID_SCHEDULE,
+                "드롭스 일정 감지 · ${endStr}까지 자동 시청",
+                if (wakeStr.isNotBlank()) {
+                    "전체 달성 시 즉시 시청을 중단하고, 다음 드롭스 갱신($wakeStr)에 자동으로 다시 켜집니다."
+                } else {
+                    "${endStr}까지 자동 시청하며, 전체 달성 시 자동으로 시청을 중단합니다."
+                }
+            )
+            refreshServiceNotification()
         }
     }
 
@@ -859,10 +933,16 @@ class DropsForegroundService : LifecycleService() {
                         "달성 ${status.readyToClaimCount}개"
                     else -> targetBadge
                 }
+                val endMs = prefs.knownCampaignEndMs
+                val endTag = if (endMs > System.currentTimeMillis()) {
+                    " · ${CampaignScheduleParser.formatShortDateTime(endMs)}까지"
+                } else {
+                    ""
+                }
                 NotificationContent(
                     title = nTitle,
                     line1 = progLine,
-                    line2 = "$stateLabel (데이터 절약 모드 ${ResourceBlocker.totalBlocked()}건 차단)",
+                    line2 = "$stateLabel$endTag (데이터 절약 모드 ${ResourceBlocker.totalBlocked()}건 차단)",
                     subText = subSummary
                 )
             }
@@ -1095,12 +1175,14 @@ class DropsForegroundService : LifecycleService() {
                     view: WebView?,
                     request: WebResourceRequest?
                 ): Boolean {
-                    val uri = request?.url ?: return true
+                    val req = request ?: return true
+                    val uri = req.url ?: return true
                     val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: ""
                     if (scheme == "about") return false
                     if (scheme != "http" && scheme != "https") return true
+                    if (!req.isForMainFrame) return false
                     val host = uri.host?.lowercase(Locale.ROOT) ?: return true
-                    // Restrict background WebView top-level navigation to Twitch auth/web domains
+                    // Restrict background WebView top-level navigation to Twitch domains
                     return !(host == "twitch.tv" || host.endsWith(".twitch.tv"))
                 }
 
@@ -1269,10 +1351,16 @@ class DropsForegroundService : LifecycleService() {
         val cm = connectivityManager ?: return true to ""
         val activeNet = cm.activeNetwork ?: return false to "인터넷 연결 없음"
         val caps = cm.getNetworkCapabilities(activeNet) ?: return false to "네트워크 확인 불가"
-        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
-            !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-        ) {
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
             return false to "인터넷 연결 없음"
+        }
+        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)) {
+            return false to "Wi-Fi 인증 필요"
+        }
+        // VPNs/Private DNS can omit NET_CAPABILITY_VALIDATED while working fine; enforce VALIDATED on non-VPN links
+        val isVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        if (!isVpn && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+            return false to "인터넷 응답 확인 중"
         }
         if (prefs.wifiOnly && !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
             return false to "Wi-Fi 대기 중"
@@ -1942,6 +2030,7 @@ class DropsForegroundService : LifecycleService() {
         pausedAfterAllDropsCompleted = true
         completedCampaignSignature = campaignSignature
         prefs.completedCampaignSignature = campaignSignature
+        prefs.completedCampaignEndMs = prefs.knownCampaignEndMs
         lastCheckTimeStr = formatTimeOffset(0L)
         nextCheckTimeStr = formatTimeOffset(CAMPAIGN_POLL_INTERVAL_MS)
         applyOverlayMode()
@@ -2342,6 +2431,7 @@ class DropsForegroundService : LifecycleService() {
         private const val NOTIFICATION_ID_CLAIMED = 1002
         private const val NOTIFICATION_ID_LOGIN = 1003
         private const val NOTIFICATION_ID_DROPS_STARTED = 1004
+        private const val NOTIFICATION_ID_SCHEDULE = 1005
 
         private const val HEALTH_STEADY_MS = 60_000L
         private const val HEALTH_RECOVER_MS = 12_000L
