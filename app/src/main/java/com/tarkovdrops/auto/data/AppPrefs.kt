@@ -81,6 +81,16 @@ class AppPrefs(context: Context) {
         get() = prefs.getString(KEY_COMPLETED_DAY_KEY, "") ?: ""
         set(value) = prefs.edit().putString(KEY_COMPLETED_DAY_KEY, value).apply()
 
+    // GQL campaign IDs observed as completed on completedDayKey (allows same-day wake if a brand-new campaign ID appears)
+    var completedCampaignIds: Set<String>
+        get() = prefs.getStringSet(KEY_COMPLETED_CAMPAIGN_IDS, emptySet())?.toSet() ?: emptySet()
+        set(value) = prefs.edit().putStringSet(KEY_COMPLETED_CAMPAIGN_IDS, value.toSet()).apply()
+
+    // Lightweight session flag cached for DropsWakeReceiver (avoids loading Chromium CookieManager in BroadcastReceiver)
+    var hasTwitchSession: Boolean
+        get() = prefs.getBoolean(KEY_HAS_TWITCH_SESSION, true)
+        set(value) = prefs.edit().putBoolean(KEY_HAS_TWITCH_SESSION, value).apply()
+
     companion object {
         private const val PREFS_NAME = "tarkov_drops_prefs"
         private const val KEY_PREFERRED_STREAMERS = "preferred_streamers"
@@ -99,5 +109,7 @@ class AppPrefs(context: Context) {
         private const val KEY_COMPLETED_CAMPAIGN_SIG = "completed_campaign_sig"
         private const val KEY_COMPLETED_CAMPAIGN_END_MS = "completed_campaign_end_ms"
         private const val KEY_COMPLETED_DAY_KEY = "completed_day_key"
+        private const val KEY_COMPLETED_CAMPAIGN_IDS = "completed_campaign_ids"
+        private const val KEY_HAS_TWITCH_SESSION = "has_twitch_session"
     }
 }

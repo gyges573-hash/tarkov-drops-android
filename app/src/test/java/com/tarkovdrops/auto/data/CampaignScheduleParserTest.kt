@@ -103,6 +103,41 @@ class CampaignScheduleParserTest {
     }
 
     @Test
+    fun earlyJanuaryDoesNotPushExpiredDecemberDateIntoNextYear() {
+        val now = kstMillis(2027, 1, 6, 10, 0)
+        val parsed = CampaignScheduleParser.parseEndTimestampMs(
+            "Ends Dec 28, 11:59 PM GMT+9",
+            nowMs = now,
+            defaultTz = kst
+        )
+        assertEquals(kstMillis(2026, 12, 28, 23, 59), parsed)
+        assertNull(
+            CampaignScheduleParser.findEarliestFutureEndMs(
+                listOf("Ends Dec 28, 11:59 PM GMT+9"),
+                nowMs = now,
+                defaultTz = kst
+            )
+        )
+    }
+
+    @Test
+    fun honorsExplicitYearInEnglishAndKoreanDates() {
+        val now = kstMillis(2026, 12, 29, 16, 30)
+        val en = CampaignScheduleParser.parseEndTimestampMs(
+            "Jan 5, 2027 11:59 PM GMT+9",
+            nowMs = now,
+            defaultTz = kst
+        )
+        val ko = CampaignScheduleParser.parseEndTimestampMs(
+            "2027년 1월 5일 오후 11:59 GMT+9",
+            nowMs = now,
+            defaultTz = kst
+        )
+        assertEquals(kstMillis(2027, 1, 5, 23, 59), en)
+        assertEquals(kstMillis(2027, 1, 5, 23, 59), ko)
+    }
+
+    @Test
     fun returnsNullForInvalidText() {
         val now = kstMillis(2026, 12, 29, 16, 30)
         assertNull(CampaignScheduleParser.parseEndTimestampMs("진행 중인 드롭스 없음", now, kst))

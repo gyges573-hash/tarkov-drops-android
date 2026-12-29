@@ -1,27 +1,30 @@
 package com.tarkovdrops.auto.data
 
-import java.text.SimpleDateFormat
 import java.time.Instant
 import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Calendar
-import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 
 /**
- * Parses Korean and English Twitch Drops campaign end dates (from /drops/inventory and /drops/campaigns)
- * to determine the exact upcoming campaign rollover timestamp (e.g., Day 2 ending 12/29 23:59 -> wake 12/30 00:03).
+ * Parses Korean, English, and ISO-8601 Twitch Drops campaign end dates
+ * (from GQL, /drops/inventory, and /drops/campaigns).
  */
 object CampaignScheduleParser {
 
     private val koreanDateRegex = Regex(
-        """(\d{1,2})\s*월\s*(\d{1,2})\s*일(?:\s*\([^)]*\))?\s*(?:(오전|오후)\s*)?(\d{1,2})\s*:\s*(\d{2})"""
+        """(?:(\d{4})\s*년\s*)?(\d{1,2})\s*월\s*(\d{1,2})\s*일(?:\s*\([^)]*\))?\s*(?:(오전|오후)\s*)?(\d{1,2})\s*:\s*(\d{2})"""
     )
 
     private val englishDateRegex = Regex(
-        """(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+(\d{1,2})(?:,?\s*\d{4})?,?\s+(\d{1,2}):(\d{2})\s*(AM|PM)""",
+        """(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+(\d{1,2})(?:,?\s*(\d{4}))?,?\s+(\d{1,2}):(\d{2})\s*(AM|PM)""",
         RegexOption.IGNORE_CASE
     )
+
+    private val shortDateTimeFmt: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("M/d HH:mm", Locale.KOREA)
 
     private val englishMonths = mapOf(
         "jan" to 1, "feb" to 2, "mar" to 3, "apr" to 4,
@@ -80,17 +83,18 @@ object CampaignScheduleParser {
         if (koMatches.isNotEmpty()) {
             // In ranges ("start ~ end"), the last match is the end date
             val last = koMatches.last()
-            val month = last.groupValues[1].toIntOrNull() ?: return null
-            val day = last.groupValues[2].toIntOrNull() ?: return null
-            val ampm = last.groupValues[3]
-            val hourRaw = last.groupValues[4].toIntOrNull() ?: return null
-            val minute = last.groupValues[5].toIntOrNull() ?: return null
+            val explicitYear = last.groupValues[1].toIntOrNull()
+            val month = last.groupValues[2].toIntOrNull() ?: return null
+            val day = last.groupValues[3].toIntOrNull() ?: return null
+            val ampm = last.groupValues[4]
+            val hourRaw = last.groupValues[5].toIntOrNull() ?: return null
+            val minute = last.groupValues[6].toIntOrNull() ?: return null
             val hour24 = when (ampm) {
                 "오전" -> to24Hour(hourRaw, isPm = false)
                 "오후" -> to24Hour(hourRaw, isPm = true)
                 else -> hourRaw
             }
-            return resolveYearAndMillis(month, day, hour24, minute, nowMs, tz)
+            return resolveYearAndMillis(explicitYear, month, day, hour24, minute, nowMs, tz)
         }
 
         val enMatches = englishDateRegex.findAll(raw).toList()
@@ -99,11 +103,12 @@ object CampaignScheduleParser {
             val monKey = last.groupValues[1].lowercase(Locale.US).take(3)
             val month = englishMonths[monKey] ?: return null
             val day = last.groupValues[2].toIntOrNull() ?: return null
-            val hour12 = last.groupValues[3].toIntOrNull() ?: return null
-            val minute = last.groupValues[4].toIntOrNull() ?: return null
-            val isPm = last.groupValues[5].equals("PM", ignoreCase = true)
+            val explicitYear = last.groupValues[3].toIntOrNull()
+            val hour12 = last.groupValues[4].toIntOrNull() ?: return null
+            val minute = last.groupValues[5].toIntOrNull() ?: return null
+            val isPm = last.groupValues[6].equals("PM", ignoreCase = true)
             val hour24 = to24Hour(hour12, isPm = isPm)
-            return resolveYearAndMillis(month, day, hour24, minute, nowMs, tz)
+            return resolveYearAndMillis(explicitYear, month, day, hour24, minute, nowMs, tz)
         }
 
         return null
@@ -125,6 +130,7 @@ object CampaignScheduleParser {
     }
 
     private fun resolveYearAndMillis(
+        explicitYear: Int?,
         month: Int,
         day: Int,
         hour24: Int,
@@ -144,19 +150,26 @@ object CampaignScheduleParser {
             return c.timeInMillis
         }
 
+        if (explicitYear != null && explicitYear in 2020..2100) {
+            return buildForYear(explicitYear)
+        }
+
         val currentYearMs = buildForYear(baseYear)
-        // Handle Dec -> Jan year rollover (e.g. today is Dec 29 and end date is Jan 5)
         val sixtyDaysMs = 60L * 24 * 60 * 60 * 1000L
-        return if (currentYearMs < nowMs - sixtyDaysMs) {
-            buildForYear(baseYear + 1)
-        } else {
-            currentYearMs
+        val halfYearMs = 180L * 24 * 60 * 60 * 1000L
+        return when {
+            // Dec -> Jan year rollover (e.g. today is Dec 29 and end date is Jan 5)
+            currentYearMs < nowMs - sixtyDaysMs -> buildForYear(baseYear + 1)
+            // Early Jan seeing expired Dec date (e.g. today is Jan 6 and string is Dec 28)
+            currentYearMs > nowMs + halfYearMs -> buildForYear(baseYear - 1)
+            else -> currentYearMs
         }
     }
 
     fun formatShortDateTime(epochMs: Long): String {
         if (epochMs <= 0L) return "-"
-        val fmt = SimpleDateFormat("M/d HH:mm", Locale.KOREA)
-        return fmt.format(Date(epochMs))
+        return shortDateTimeFmt.format(
+            Instant.ofEpochMilli(epochMs).atZone(ZoneId.systemDefault())
+        )
     }
 }

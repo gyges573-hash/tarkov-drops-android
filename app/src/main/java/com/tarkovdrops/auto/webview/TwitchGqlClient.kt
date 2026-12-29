@@ -20,7 +20,8 @@ data class GqlDropCampaign(
     val status: String, // "ACTIVE" or "UPCOMING"
     val startAtMs: Long?,
     val endAtMs: Long?,
-    val dropCount: Int = 0
+    val dropCount: Int = 0,
+    val hasWatchableDrops: Boolean = true
 )
 
 data class GqlCampaignFetchResult(
@@ -53,6 +54,10 @@ object TwitchGqlClient {
 
     private const val CONNECT_TIMEOUT_MS = 8_000
     private const val READ_TIMEOUT_MS = 10_000
+    private const val INTEGRITY_COOLDOWN_MS = 6L * 60 * 60 * 1000L
+
+    @Volatile
+    private var dashboardIntegrityBlockedUntilMs: Long = 0L
 
     private val probeLogins = listOf(
         "battlestategames",
@@ -76,7 +81,9 @@ object TwitchGqlClient {
         "nogenerals",
         "jessekazam",
         "axel_tv",
-        "dylhero"
+        "dylhero",
+        "baddie",
+        "vox_e"
     )
 
     suspend fun fetchDropsCampaigns(
@@ -90,8 +97,8 @@ object TwitchGqlClient {
         var dashboardOk = false
         var dashboardTotal = 0
 
-        // 1) Try ViewerDropsDashboard with OAuth (returns full dashboard including upcoming when accepted)
-        if (!oauthToken.isNullOrBlank()) {
+        // 1) Try ViewerDropsDashboard with OAuth (skip for 6h if Kasada integrity rejected it recently)
+        if (!oauthToken.isNullOrBlank() && nowMs >= dashboardIntegrityBlockedUntilMs) {
             val persistedBody = JSONArray().put(
                 JSONObject().apply {
                     put("operationName", "ViewerDropsDashboard")
@@ -109,6 +116,13 @@ object TwitchGqlClient {
             ).toString()
 
             val (code1, body1) = postGql(persistedBody, oauthToken)
+            if (code1 == 401) {
+                return@withContext GqlCampaignFetchResult(
+                    ok = false,
+                    authExpired = true,
+                    diagnostic = "dash:http401"
+                )
+            }
             if (body1 != null && code1 in 200..299) {
                 val parsed = parseDashboardResponse(body1, targetGame, nowMs)
                 if (parsed.ok) {
@@ -119,6 +133,9 @@ object TwitchGqlClient {
                         return@withContext parsed.copy(diagnostic = "dashboard(${parsed.totalCampaignsOnTwitch})")
                     }
                 } else {
+                    if (parsed.diagnostic.contains("integrity", ignoreCase = true)) {
+                        dashboardIntegrityBlockedUntilMs = nowMs + INTEGRITY_COOLDOWN_MS
+                    }
                     diagNotes.add("dash:${parsed.diagnostic.ifBlank { "empty" }}")
                 }
             } else {
@@ -132,11 +149,11 @@ object TwitchGqlClient {
             .map { it.trim().lowercase(Locale.ROOT) }
             .filter { it.matches(Regex("^[a-z0-9_]{2,30}$")) }
             .distinct()
-            .take(26)
+            .take(24)
 
         val liveTargets = fetchLiveTargetChannelIds(candidateLogins, targetGame)
         if (liveTargets.isNotEmpty()) {
-            val sampleIds = liveTargets.take(4).map { it.first }
+            val sampleIds = selectBalancedSampleIds(liveTargets, targetGame, maxCount = 4)
             val dropsBatch = JSONArray()
             for (cid in sampleIds) {
                 dropsBatch.put(
@@ -207,6 +224,27 @@ object TwitchGqlClient {
             ok = false,
             diagnostic = diagNotes.joinToString(",").ifBlank { "network" }
         )
+    }
+
+    internal fun selectBalancedSampleIds(
+        liveTargets: List<Pair<String, String>>,
+        targetGame: TargetGame,
+        maxCount: Int = 4
+    ): List<String> {
+        if (liveTargets.isEmpty() || maxCount <= 0) return emptyList()
+        if (targetGame != TargetGame.BOTH) {
+            return liveTargets.map { it.first }.distinct().take(maxCount)
+        }
+        val eftIds = liveTargets.filter { it.second == "eft" }.map { it.first }.distinct()
+        val arenaIds = liveTargets.filter { it.second == "arena" }.map { it.first }.distinct()
+        val picked = linkedSetOf<String>()
+        picked.addAll(eftIds.take(2))
+        picked.addAll(arenaIds.take(2))
+        for (id in eftIds + arenaIds) {
+            if (picked.size >= maxCount) break
+            picked.add(id)
+        }
+        return picked.toList()
     }
 
     /**
@@ -441,14 +479,20 @@ object TwitchGqlClient {
 
         val dropsArr = c.optJSONArray("timeBasedDrops")
         val dropCount = dropsArr?.length() ?: 0
-        if (dropsArr != null && (startMs == null || endMs == null)) {
+        var hasWatchable = true
+        if (dropsArr != null) {
+            var anyWatchMinutes = false
             for (k in 0 until dropsArr.length()) {
                 val d = dropsArr.optJSONObject(k) ?: continue
+                if (d.optInt("requiredMinutesWatched", 0) > 0) {
+                    anyWatchMinutes = true
+                }
                 val dStart = CampaignScheduleParser.parseIsoTimestampMs(d.optString("startAt", ""))
                 val dEnd = CampaignScheduleParser.parseIsoTimestampMs(d.optString("endAt", ""))
                 if (dStart != null && (startMs == null || dStart < startMs)) startMs = dStart
                 if (dEnd != null && (endMs == null || dEnd > endMs)) endMs = dEnd
             }
+            hasWatchable = anyWatchMinutes
         }
 
         if (status == "EXPIRED") return null
@@ -465,7 +509,8 @@ object TwitchGqlClient {
             status = if (status == "UPCOMING") "UPCOMING" else "ACTIVE",
             startAtMs = startMs,
             endAtMs = endMs,
-            dropCount = dropCount
+            dropCount = dropCount,
+            hasWatchableDrops = hasWatchable
         )
     }
 

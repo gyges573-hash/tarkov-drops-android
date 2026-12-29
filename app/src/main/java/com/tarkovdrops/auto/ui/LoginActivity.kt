@@ -10,6 +10,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import com.tarkovdrops.auto.data.AppPrefs
 import com.tarkovdrops.auto.databinding.ActivityLoginBinding
 import com.tarkovdrops.auto.webview.TwitchConfig
 
@@ -62,6 +63,7 @@ class LoginActivity : AppCompatActivity() {
                 CookieManager.getInstance().flush()
                 if (!notifiedLoginSuccess && TwitchConfig.isLoggedIn()) {
                     notifiedLoginSuccess = true
+                    AppPrefs(this@LoginActivity).hasTwitchSession = true
                     binding.tvLoginHeader.text = "로그인 완료! 오른쪽 '완료' 버튼을 누르세요"
                     Toast.makeText(
                         this@LoginActivity,

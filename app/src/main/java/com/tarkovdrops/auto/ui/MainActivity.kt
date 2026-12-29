@@ -49,6 +49,7 @@ import com.tarkovdrops.auto.webview.TwitchGqlClient
 import com.tarkovdrops.auto.webview.TwitchScripts
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -101,9 +102,16 @@ class MainActivity : AppCompatActivity() {
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             refreshPermissionsUi()
             lastRequestedPerm = null
-            if (!granted && notifSystemPromptTried) {
-                openedNotifSettings = true
-                openAppNotificationSettings()
+            if (!granted) {
+                val permanentlyDenied = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    !shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)
+                if (permanentlyDenied && !openedNotifSettings) {
+                    openedNotifSettings = true
+                    openAppNotificationSettings()
+                } else {
+                    guidedPermFlowActive = false
+                    autoStartAfterPerms = false
+                }
                 return@registerForActivityResult
             }
             if (guidedPermFlowActive) {
@@ -159,12 +167,28 @@ class MainActivity : AppCompatActivity() {
             if (openedNotifSettings) {
                 openedNotifSettings = false
                 lastRequestedPerm = null
+                if (!isNotificationGranted()) {
+                    // User returned without enabling notifications -> stop guided loop cleanly
+                    guidedPermFlowActive = false
+                    autoStartAfterPerms = false
+                    return
+                }
                 continueGuidedPermissionFlow()
                 return
             }
             val prev = lastRequestedPerm
             if (prev != null && prev != RequiredPerm.NOTIFICATIONS) {
                 lastRequestedPerm = null
+                val stillMissingPrev = when (prev) {
+                    RequiredPerm.OVERLAY -> !Settings.canDrawOverlays(this)
+                    RequiredPerm.BATTERY -> !isBatteryIgnored()
+                    RequiredPerm.NOTIFICATIONS -> !isNotificationGranted()
+                }
+                if (stillMissingPrev) {
+                    guidedPermFlowActive = false
+                    autoStartAfterPerms = false
+                    return
+                }
                 continueGuidedPermissionFlow()
                 return
             }
@@ -381,7 +405,6 @@ class MainActivity : AppCompatActivity() {
         if (!manual) {
             val elapsed = System.currentTimeMillis() - prefs.lastAutoUpdateCheckMs
             if (elapsed < 12 * 60 * 60 * 1000L) return
-            prefs.lastAutoUpdateCheckMs = System.currentTimeMillis()
         }
         val currentVer = currentAppVersion()
         if (manual) {
@@ -393,11 +416,13 @@ class MainActivity : AppCompatActivity() {
 
         updateCheckJob = lifecycleScope.launch {
             val result = UpdateChecker.checkLatestRelease(currentVer)
+            if (isFinishing || isDestroyed) return@launch
             binding.btnCheckUpdate.isEnabled = true
             binding.progressUpdateCheck.visibility = View.GONE
 
             when (result) {
                 is UpdateCheckResult.UpdateAvailable -> {
+                    prefs.lastAutoUpdateCheckMs = System.currentTimeMillis()
                     val rel = result.release
                     binding.tvUpdateStatus.text = "새 버전 ${rel.tagName}"
                     binding.tvUpdateStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_gold))
@@ -405,6 +430,7 @@ class MainActivity : AppCompatActivity() {
                     showUpdateAvailableDialog(rel, currentVer)
                 }
                 is UpdateCheckResult.UpToDate -> {
+                    prefs.lastAutoUpdateCheckMs = System.currentTimeMillis()
                     binding.tvUpdateStatus.text = "최신 버전"
                     binding.tvUpdateStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.status_ok))
                     if (manual) {
@@ -568,10 +594,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         val next = missing.first()
-        if (next == RequiredPerm.NOTIFICATIONS) {
+        if (next == RequiredPerm.NOTIFICATIONS && !notifSystemPromptTried) {
             requestPermissionAction(next)
         } else {
-            // Brief 1-step guide right before opening Android Settings so user knows what to toggle
+            // Brief 1-step guide right before opening Android Settings so user can also skip cleanly
             MaterialAlertDialogBuilder(this)
                 .setTitle("${next.title} (${3 - missing.size + 1}/3)")
                 .setMessage("${next.shortReason}\n\n[설정 방법]\n${next.stepGuide}")
@@ -631,6 +657,19 @@ class MainActivity : AppCompatActivity() {
                         isFocusable = false
                         isFocusableInTouchMode = false
                         webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(
+                                view: WebView?,
+                                request: WebResourceRequest?
+                            ): Boolean {
+                                val req = request ?: return true
+                                val uri = req.url ?: return true
+                                val scheme = uri.scheme?.lowercase() ?: ""
+                                if (scheme == "about") return false
+                                if (scheme != "http" && scheme != "https") return true
+                                if (!req.isForMainFrame) return false
+                                return !TwitchConfig.isTwitchHost(uri.toString())
+                            }
+
                             override fun shouldInterceptRequest(
                                 view: WebView?,
                                 request: WebResourceRequest?
@@ -685,7 +724,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             } finally {
-                withContext(Dispatchers.Main) {
+                withContext(NonCancellable + Dispatchers.Main.immediate) {
                     tempWv?.let { wv ->
                         try {
                             wv.stopLoading()
@@ -741,163 +780,193 @@ class MainActivity : AppCompatActivity() {
             val targetGame = prefs.targetGame
             val targetMode = targetGame.jsMode
             val foundDates = mutableListOf<String>()
+            val watchableDates = mutableListOf<String>()
             val campaignSummaries = mutableListOf<String>()
             var totalSeenCampaigns = 0
             var loggedOut = false
+            var gqlDiag = ""
+            var gqlOk = false
 
-            // Stage 1 (Instant, ~0.1~0.3s, zero WebView): Direct official Twitch GQL query
-            val extraLogins = buildList {
-                addAll(prefs.preferredStreamersList())
-                val curCh = DropsStateRepository.state.value.currentChannel
-                    .substringAfter("] ", "")
-                    .trim()
-                if (curCh.isNotBlank() && !curCh.contains(" ")) add(curCh)
-            }
-            val gqlRes = TwitchGqlClient.fetchDropsCampaigns(targetGame, extraLogins = extraLogins)
-            val gqlDiag = gqlRes.diagnostic
-            if (gqlRes.authExpired) {
-                loggedOut = true
-            } else if (gqlRes.ok) {
-                totalSeenCampaigns = maxOf(gqlRes.totalCampaignsOnTwitch, gqlRes.liveChannelsChecked)
-                for (c in gqlRes.campaigns) {
-                    val gTag = if (c.gameKey == "arena") "[아레나]" else "[본편]"
-                    val statusTag = if (c.status == "UPCOMING") " (예정)" else ""
-                    val dropTag = if (c.dropCount > 0) " · 보상 ${c.dropCount}개" else ""
-                    val rangeText = when {
-                        c.startAtMs != null && c.endAtMs != null ->
-                            "${CampaignScheduleParser.formatShortDateTime(c.startAtMs)} ~ ${CampaignScheduleParser.formatShortDateTime(c.endAtMs)}"
-                        c.endAtMs != null ->
-                            "${CampaignScheduleParser.formatShortDateTime(c.endAtMs)}까지"
-                        else -> ""
-                    }
-                    val line = "$gTag ${c.name}$statusTag$dropTag" + if (rangeText.isNotBlank()) "\n   $rangeText" else ""
-                    if (!campaignSummaries.contains(line)) campaignSummaries.add(line)
-                    if (c.endAtMs != null) {
-                        foundDates.add(java.time.Instant.ofEpochMilli(c.endAtMs).toString())
-                    }
+            try {
+                // Stage 1 (Instant, ~0.1~0.3s, zero WebView): Direct official Twitch GQL query
+                val extraLogins = buildList {
+                    addAll(prefs.preferredStreamersList())
+                    val curCh = DropsStateRepository.state.value.currentChannel
+                        .substringAfter("] ", "")
+                        .trim()
+                    if (curCh.isNotBlank() && !curCh.contains(" ")) add(curCh)
                 }
-            }
-
-            // Stage 2 (Fallback only if direct GQL failed): WebView /drops/campaigns + /drops/inventory
-            if (!loggedOut && !gqlRes.ok) {
-                val rootView = findViewById<ViewGroup>(android.R.id.content)
-                var tempWv: BackgroundWebView? = null
-                try {
-                    tempWv = withContext(Dispatchers.Main) {
-                        BackgroundWebView(this@MainActivity).apply {
-                            setStealthImageBlocking(true)
-                            setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
-                            isClickable = false
-                            isFocusable = false
-                            isFocusableInTouchMode = false
-                            webViewClient = object : WebViewClient() {
-                                override fun onPageStarted(
-                                    view: WebView?,
-                                    url: String?,
-                                    favicon: android.graphics.Bitmap?
-                                ) {
-                                    super.onPageStarted(view, url, favicon)
-                                    view?.evaluateJavascript(TwitchScripts.INSTALL_CAMPAIGN_GQL_TAP_JS, null)
-                                }
-
-                                override fun shouldInterceptRequest(
-                                    view: WebView?,
-                                    request: WebResourceRequest?
-                                ): WebResourceResponse? =
-                                    ResourceBlocker.shouldBlock(request, allowPreviewImages = false)
-                            }
-                            // Behind opaque NestedScrollView so touches/scrolling never freeze
-                            rootView.addView(this, 0, FrameLayout.LayoutParams(1080, 1920))
-                            loadUrl(TwitchConfig.TWITCH_CAMPAIGNS_URL)
+                val gqlRes = TwitchGqlClient.fetchDropsCampaigns(targetGame, extraLogins = extraLogins)
+                gqlDiag = gqlRes.diagnostic
+                gqlOk = gqlRes.ok
+                if (gqlRes.authExpired) {
+                    loggedOut = true
+                } else if (gqlRes.ok) {
+                    totalSeenCampaigns = maxOf(gqlRes.totalCampaignsOnTwitch, gqlRes.liveChannelsChecked)
+                    for (c in gqlRes.campaigns) {
+                        val gTag = if (c.gameKey == "arena") "[아레나]" else "[본편]"
+                        val statusTag = when {
+                            c.status == "UPCOMING" -> " (예정)"
+                            !c.hasWatchableDrops -> " (구독/이벤트)"
+                            else -> ""
                         }
-                    }
-
-                    fun absorbCampaignJson(r: JSONObject?) {
-                        if (r == null) return
-                        val tot = r.optInt("totalCampaigns", 0)
-                        if (tot > totalSeenCampaigns) totalSeenCampaigns = tot
-                        r.optJSONArray("gqlCampaigns")?.let { arr ->
-                            for (i in 0 until arr.length()) {
-                                val obj = arr.optJSONObject(i) ?: continue
-                                val gTag = if (obj.optString("gameKey") == "arena") "[아레나]" else "[본편]"
-                                val name = obj.optString("name", "Drops").trim()
-                                val startIso = obj.optString("startAt", "")
-                                val endIso = obj.optString("endAt", "")
-                                val status = obj.optString("status", "")
-                                if (endIso.isNotBlank() && !foundDates.contains(endIso)) {
-                                    foundDates.add(endIso)
-                                }
-                                val startMs = CampaignScheduleParser.parseIsoTimestampMs(startIso)
-                                val endMs = CampaignScheduleParser.parseIsoTimestampMs(endIso)
-                                val rangeText = when {
-                                    startMs != null && endMs != null ->
-                                        "${CampaignScheduleParser.formatShortDateTime(startMs)} ~ ${CampaignScheduleParser.formatShortDateTime(endMs)}"
-                                    endMs != null ->
-                                        "${CampaignScheduleParser.formatShortDateTime(endMs)}까지"
-                                    else -> ""
-                                }
-                                val statusTag = if (status.equals("UPCOMING", ignoreCase = true)) " (예정)" else ""
-                                val line = "$gTag $name$statusTag" + if (rangeText.isNotBlank()) " · $rangeText" else ""
-                                if (!campaignSummaries.contains(line)) campaignSummaries.add(line)
-                            }
+                        val dropTag = if (c.dropCount > 0) " · 보상 ${c.dropCount}개" else ""
+                        val rangeText = when {
+                            c.startAtMs != null && c.endAtMs != null ->
+                                "${CampaignScheduleParser.formatShortDateTime(c.startAtMs)} ~ ${CampaignScheduleParser.formatShortDateTime(c.endAtMs)}"
+                            c.endAtMs != null ->
+                                "${CampaignScheduleParser.formatShortDateTime(c.endAtMs)}까지"
+                            else -> ""
                         }
-                        r.optJSONArray("endTimeTexts")?.let { arr ->
-                            for (i in 0 until arr.length()) {
-                                val s = arr.optString(i).trim()
-                                if (s.isNotEmpty() && !foundDates.contains(s)) foundDates.add(s)
-                            }
-                        }
-                    }
-
-                    delay(2_800L)
-                    val campJs = TwitchScripts.checkTarkovCampaignJs(targetMode, expandMatching = true)
-                    var expanded = false
-                    for (step in 0 until 8) {
-                        val r = evalJson(tempWv, campJs)
-                        if (r?.optBoolean("loggedOut", false) == true) {
-                            loggedOut = true
-                            break
-                        }
-                        absorbCampaignJson(r)
-                        if (r?.optBoolean("expandedJustNow", false) == true) {
-                            expanded = true
-                            delay(1_200L)
-                            val rExp = evalJson(
-                                tempWv,
-                                TwitchScripts.checkTarkovCampaignJs(targetMode, expandMatching = false)
-                            )
-                            absorbCampaignJson(rExp)
-                        }
-                        if (campaignSummaries.isNotEmpty() || foundDates.isNotEmpty() || expanded) {
-                            break
-                        }
-                        withContext(Dispatchers.Main) {
-                            tempWv.evaluateJavascript(TwitchScripts.scrollTwitchContainersJs(2400), null)
-                        }
-                        delay(900L)
-                    }
-                } finally {
-                    withContext(Dispatchers.Main) {
-                        tempWv?.let { wv ->
-                            try {
-                                wv.stopLoading()
-                                wv.loadUrl("about:blank")
-                                rootView.removeView(wv)
-                                wv.destroy()
-                            } catch (_: Exception) {
-                            }
+                        val line = "$gTag ${c.name}$statusTag$dropTag" + if (rangeText.isNotBlank()) "\n   $rangeText" else ""
+                        if (!campaignSummaries.contains(line)) campaignSummaries.add(line)
+                        if (c.endAtMs != null) {
+                            val iso = java.time.Instant.ofEpochMilli(c.endAtMs).toString()
+                            foundDates.add(iso)
+                            if (c.hasWatchableDrops) watchableDates.add(iso)
                         }
                     }
                 }
+
+                // Stage 2 (Fallback only if direct GQL failed): WebView /drops/campaigns
+                if (!loggedOut && !gqlOk) {
+                    val rootView = findViewById<ViewGroup>(android.R.id.content)
+                    var tempWv: BackgroundWebView? = null
+                    try {
+                        tempWv = withContext(Dispatchers.Main) {
+                            BackgroundWebView(this@MainActivity).apply {
+                                setStealthImageBlocking(true)
+                                setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
+                                isClickable = false
+                                isFocusable = false
+                                isFocusableInTouchMode = false
+                                webViewClient = object : WebViewClient() {
+                                    override fun shouldOverrideUrlLoading(
+                                        view: WebView?,
+                                        request: WebResourceRequest?
+                                    ): Boolean {
+                                        val req = request ?: return true
+                                        val uri = req.url ?: return true
+                                        val scheme = uri.scheme?.lowercase() ?: ""
+                                        if (scheme == "about") return false
+                                        if (scheme != "http" && scheme != "https") return true
+                                        if (!req.isForMainFrame) return false
+                                        return !TwitchConfig.isTwitchHost(uri.toString())
+                                    }
+
+                                    override fun onPageStarted(
+                                        view: WebView?,
+                                        url: String?,
+                                        favicon: android.graphics.Bitmap?
+                                    ) {
+                                        super.onPageStarted(view, url, favicon)
+                                        if (TwitchConfig.isTwitchHost(url)) {
+                                            view?.evaluateJavascript(TwitchScripts.INSTALL_CAMPAIGN_GQL_TAP_JS, null)
+                                        }
+                                    }
+
+                                    override fun shouldInterceptRequest(
+                                        view: WebView?,
+                                        request: WebResourceRequest?
+                                    ): WebResourceResponse? =
+                                        ResourceBlocker.shouldBlock(request, allowPreviewImages = false)
+                                }
+                                // Behind opaque NestedScrollView so touches/scrolling never freeze
+                                rootView.addView(this, 0, FrameLayout.LayoutParams(1080, 1920))
+                                loadUrl(TwitchConfig.TWITCH_CAMPAIGNS_URL)
+                            }
+                        }
+
+                        fun absorbCampaignJson(r: JSONObject?) {
+                            if (r == null) return
+                            val tot = r.optInt("totalCampaigns", 0)
+                            if (tot > totalSeenCampaigns) totalSeenCampaigns = tot
+                            r.optJSONArray("gqlCampaigns")?.let { arr ->
+                                for (i in 0 until arr.length()) {
+                                    val obj = arr.optJSONObject(i) ?: continue
+                                    val gTag = if (obj.optString("gameKey") == "arena") "[아레나]" else "[본편]"
+                                    val name = obj.optString("name", "Drops").trim()
+                                    val startIso = obj.optString("startAt", "")
+                                    val endIso = obj.optString("endAt", "")
+                                    val status = obj.optString("status", "")
+                                    if (endIso.isNotBlank() && !foundDates.contains(endIso)) {
+                                        foundDates.add(endIso)
+                                    }
+                                    val startMs = CampaignScheduleParser.parseIsoTimestampMs(startIso)
+                                    val endMs = CampaignScheduleParser.parseIsoTimestampMs(endIso)
+                                    val rangeText = when {
+                                        startMs != null && endMs != null ->
+                                            "${CampaignScheduleParser.formatShortDateTime(startMs)} ~ ${CampaignScheduleParser.formatShortDateTime(endMs)}"
+                                        endMs != null ->
+                                            "${CampaignScheduleParser.formatShortDateTime(endMs)}까지"
+                                        else -> ""
+                                    }
+                                    val statusTag = if (status.equals("UPCOMING", ignoreCase = true)) " (예정)" else ""
+                                    val line = "$gTag $name$statusTag" + if (rangeText.isNotBlank()) " · $rangeText" else ""
+                                    if (!campaignSummaries.contains(line)) campaignSummaries.add(line)
+                                }
+                            }
+                            r.optJSONArray("endTimeTexts")?.let { arr ->
+                                for (i in 0 until arr.length()) {
+                                    val s = arr.optString(i).trim()
+                                    if (s.isNotEmpty() && !foundDates.contains(s)) foundDates.add(s)
+                                }
+                            }
+                        }
+
+                        delay(2_800L)
+                        val campJs = TwitchScripts.checkTarkovCampaignJs(targetMode, expandMatching = true)
+                        var expanded = false
+                        for (step in 0 until 8) {
+                            val r = evalJson(tempWv, campJs)
+                            if (r?.optBoolean("loggedOut", false) == true) {
+                                loggedOut = true
+                                break
+                            }
+                            absorbCampaignJson(r)
+                            if (r?.optBoolean("expandedJustNow", false) == true) {
+                                expanded = true
+                                delay(1_200L)
+                                val rExp = evalJson(
+                                    tempWv,
+                                    TwitchScripts.checkTarkovCampaignJs(targetMode, expandMatching = false)
+                                )
+                                absorbCampaignJson(rExp)
+                            }
+                            if (campaignSummaries.isNotEmpty() || foundDates.isNotEmpty() || expanded) {
+                                break
+                            }
+                            withContext(Dispatchers.Main) {
+                                tempWv.evaluateJavascript(TwitchScripts.scrollTwitchContainersJs(2400), null)
+                            }
+                            delay(900L)
+                        }
+                    } finally {
+                        withContext(NonCancellable + Dispatchers.Main.immediate) {
+                            tempWv?.let { wv ->
+                                try {
+                                    wv.stopLoading()
+                                    wv.loadUrl("about:blank")
+                                    rootView.removeView(wv)
+                                    wv.destroy()
+                                } catch (_: Exception) {
+                                }
+                            }
+                        }
+                    }
+                }
+            } finally {
+                withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    binding.btnCheckSchedule.isEnabled = true
+                    binding.btnCheckSchedule.text = "일정 확인"
+                    binding.progressScheduleCheck.visibility = View.GONE
+                }
             }
 
-            withContext(Dispatchers.Main) {
-                binding.btnCheckSchedule.isEnabled = true
-                binding.btnCheckSchedule.text = "일정 확인"
-                binding.progressScheduleCheck.visibility = View.GONE
-            }
+            if (isFinishing || isDestroyed) return@launch
 
             if (loggedOut) {
+                prefs.hasTwitchSession = false
                 DropsStateRepository.log("일정 확인 실패 · 트위치 재로그인 필요")
                 Toast.makeText(this@MainActivity, "트위치 재로그인이 필요합니다.", Toast.LENGTH_SHORT).show()
                 refreshAutoWakeUi()
@@ -912,7 +981,9 @@ class MainActivity : AppCompatActivity() {
             }
             val wakeStr = if (wakeMs > 0L) CampaignScheduleParser.formatShortDateTime(wakeMs) else "꺼짐"
 
-            val earliestEnd = CampaignScheduleParser.findEarliestFutureEndMs(foundDates)
+            val earliestEnd = CampaignScheduleParser.findEarliestFutureEndMs(
+                if (watchableDates.isNotEmpty()) watchableDates else foundDates
+            )
             if (earliestEnd != null || campaignSummaries.isNotEmpty()) {
                 if (earliestEnd != null) {
                     prefs.knownCampaignEndMs = earliestEnd
@@ -948,7 +1019,7 @@ class MainActivity : AppCompatActivity() {
                     .show()
             } else {
                 val diagTag = if (gqlDiag.isNotBlank()) " [$gqlDiag]" else ""
-                val info = if (totalSeenCampaigns > 0 || gqlRes.ok) {
+                val info = if (totalSeenCampaigns > 0 || gqlOk) {
                     "현재 진행 중인 [${prefs.targetGame.shortBadge}] 드롭스 없음 · 다음 자동 기상 $wakeStr"
                 } else {
                     "트위치 응답 지연$diagTag · 다음 자동 기상($wakeStr)에 다시 확인합니다"
@@ -1113,7 +1184,8 @@ class MainActivity : AppCompatActivity() {
             binding.tvReadySubBadge.visibility = View.GONE
         }
 
-        val isBusyStatus = status.mode == ServiceMode.CHECKING ||
+        val isBusyStatus = status.manualBusy ||
+            status.mode == ServiceMode.CHECKING ||
             status.playerState.contains("탐색 중") ||
             status.playerState.contains("연결 중") ||
             status.playerState.contains("확인 중")
@@ -1258,6 +1330,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshLoginStatusUi() {
         val loggedIn = TwitchConfig.isLoggedIn()
+        prefs.hasTwitchSession = loggedIn
         if (loggedIn) {
             val user = TwitchConfig.loggedInUsername()
             binding.tvLoginStatus.text = if (user != null) "로그인됨 ($user)" else "로그인됨"
@@ -1316,11 +1389,21 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openOverlayPermissionSettings() {
-        val intent = Intent(
-            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-            Uri.parse("package:$packageName")
-        )
-        startActivity(intent)
+        try {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:$packageName")
+            )
+            startActivity(intent)
+        } catch (_: Exception) {
+            try {
+                startActivity(
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+                )
+            } catch (_: Exception) {
+                Toast.makeText(this, "설정 화면을 열 수 없습니다.", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     @SuppressLint("BatteryLife")

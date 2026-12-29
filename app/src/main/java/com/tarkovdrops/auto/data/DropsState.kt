@@ -30,6 +30,7 @@ data class DropsStatus(
     val remainingDropCount: Int = 0,
     val allDropsCompleted: Boolean = false,
     val needsLogin: Boolean = false,
+    val manualBusy: Boolean = false,
     val logs: List<String> = emptyList()
 ) {
     val isRunning: Boolean

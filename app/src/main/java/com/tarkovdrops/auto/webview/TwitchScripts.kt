@@ -357,11 +357,18 @@ object TwitchScripts {
               result.currentTime = Number(video.currentTime || 0);
               result.videoHeight = Number(video.videoHeight || 0);
 
-              if (result.videoHeight > 240 && !window.__tarkovQualityAttempted) {
-                window.__tarkovQualityAttempted = true;
+              const isAdPlaying = Boolean(
+                document.querySelector('[data-a-target="video-ad-label"], [data-test-selector="ad-banner-default-text"], [data-a-target="video-ad-countdown"]')
+              );
+              const qAttempts = Number(window.__tarkovQualityAttemptCount || 0);
+              const qLastAt = Number(window.__tarkovQualityLastAt || 0);
+              const nowTs = Date.now();
+              if (!isAdPlaying && result.videoHeight > 240 && qAttempts < 5 && (nowTs - qLastAt) >= 45000) {
+                window.__tarkovQualityAttemptCount = qAttempts + 1;
+                window.__tarkovQualityLastAt = nowTs;
                 try {
                   localStorage.setItem('video-quality', JSON.stringify({ default: '160p30' }));
-                  localStorage.setItem('s-qs-ts', String(Date.now()));
+                  localStorage.setItem('s-qs-ts', String(nowTs));
                   const settingsBtn = document.querySelector('button[data-a-target="player-settings-button"]');
                   if (settingsBtn) {
                     settingsBtn.click();
@@ -803,8 +810,11 @@ object TwitchScripts {
                         containerClaimed += 1;
                         const entry = gameTag + ' ' + (chTxt.slice(0, 56) || '100%');
                         out.claimedDrops.push(entry);
-                      } else if (/수령함|수령\s*완료|획득|claimed|완료/i.test(chTxt) || (ch.querySelector('svg') && !chBar)) {
-                        // Only count as claimed if it truly has no <100% text anywhere
+                      } else if (
+                        /(수령함|수령\s*완료|보상\s*수령함|\bclaimed\b)/i.test(chTxt) &&
+                        !/(시청|남음|잠김|필요|watch|remaining|locked)/i.test(chTxt)
+                      ) {
+                        // Strict claimed check: never miscount locked sequential drops with lock <svg> icons
                         containerClaimed += 1;
                         out.claimedDrops.push(gameTag + ' ' + (chTxt.slice(0, 56) || ('수령 완료 #' + containerClaimed)));
                       }

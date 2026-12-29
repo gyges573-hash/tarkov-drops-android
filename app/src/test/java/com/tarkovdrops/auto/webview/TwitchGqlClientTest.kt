@@ -92,8 +92,17 @@ class TwitchGqlClientTest {
                       "game": { "id": "491931", "name": "Escape from Tarkov" },
                       "endAt": "2027-01-05T14:59:59.999Z",
                       "timeBasedDrops": [
-                        { "id": "d1", "name": "Subscription Drops", "startAt": "2026-12-27T15:00:00Z", "endAt": "2027-01-05T14:59:59.999Z" },
-                        { "id": "d2", "name": "Quest Drops", "startAt": "2026-12-27T15:00:00Z", "endAt": "2027-01-05T14:59:59.999Z" }
+                        { "id": "d1", "name": "Subscription Drops", "requiredMinutesWatched": 0, "startAt": "2026-12-27T15:00:00Z", "endAt": "2027-01-05T14:59:59.999Z" },
+                        { "id": "d2", "name": "Quest Drops", "requiredMinutesWatched": 15, "startAt": "2026-12-27T15:00:00Z", "endAt": "2027-01-05T14:59:59.999Z" }
+                      ]
+                    },
+                    {
+                      "id": "sub-only-camp",
+                      "name": "Pure Sub Only",
+                      "game": { "id": "491931", "name": "Escape from Tarkov" },
+                      "endAt": "2027-01-05T14:59:59.999Z",
+                      "timeBasedDrops": [
+                        { "id": "d3", "name": "Sub Only", "requiredMinutesWatched": 0, "startAt": "2026-12-27T15:00:00Z", "endAt": "2027-01-05T14:59:59.999Z" }
                       ]
                     }
                   ]
@@ -104,13 +113,28 @@ class TwitchGqlClientTest {
 
         val result = TwitchGqlClient.parseAvailableDropsBatchResponse(json, TargetGame.BOTH, nowMs)
         assertTrue(result.ok)
-        assertEquals(1, result.campaigns.size)
-        val c = result.campaigns[0]
-        assertEquals("eft", c.gameKey)
-        assertEquals("Winter 26/27 Sub Reward", c.name)
-        assertEquals(2, c.dropCount)
-        assertNotNull(c.startAtMs)
-        assertNotNull(c.endAtMs)
+        assertEquals(2, result.campaigns.size)
+        val watchable = result.campaigns.first { it.id == "a4acf14d" }
+        assertTrue(watchable.hasWatchableDrops)
+        assertEquals(2, watchable.dropCount)
+        assertNotNull(watchable.startAtMs)
+        assertNotNull(watchable.endAtMs)
+        val subOnly = result.campaigns.first { it.id == "sub-only-camp" }
+        assertFalse(subOnly.hasWatchableDrops)
+    }
+
+    @Test
+    fun balancesEftAndArenaChannelsWhenSamplingBoth() {
+        val liveTargets = listOf(
+            "eft1" to "eft",
+            "eft2" to "eft",
+            "eft3" to "eft",
+            "eft4" to "eft",
+            "arena1" to "arena",
+            "arena2" to "arena"
+        )
+        val sampled = TwitchGqlClient.selectBalancedSampleIds(liveTargets, TargetGame.BOTH, maxCount = 4)
+        assertEquals(listOf("eft1", "eft2", "arena1", "arena2"), sampled)
     }
 
     @Test

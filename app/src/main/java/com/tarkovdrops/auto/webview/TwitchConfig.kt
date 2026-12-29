@@ -1,6 +1,8 @@
 package com.tarkovdrops.auto.webview
 
+import android.net.Uri
 import android.webkit.CookieManager
+import java.util.Locale
 
 object TwitchConfig {
     const val DESKTOP_USER_AGENT =
@@ -38,11 +40,21 @@ object TwitchConfig {
     fun authToken(): String? {
         val cookies = combinedTwitchCookies()
         return cookies.split(";")
+            .asSequence()
             .map { it.trim() }
-            .firstOrNull { it.startsWith("auth-token=") }
-            ?.substringAfter("=")
-            ?.trim()
-            ?.takeIf { it.length > 5 }
+            .filter { it.startsWith("auth-token=") }
+            .map { it.substringAfter("=").trim() }
+            .firstOrNull { it.length > 5 }
+    }
+
+    fun isTwitchHost(rawUrl: String?): Boolean {
+        if (rawUrl.isNullOrBlank()) return false
+        val host = try {
+            Uri.parse(rawUrl).host?.lowercase(Locale.ROOT)
+        } catch (_: Exception) {
+            null
+        } ?: return false
+        return host == "twitch.tv" || host.endsWith(".twitch.tv")
     }
 
     fun isLoggedIn(): Boolean = authToken() != null
