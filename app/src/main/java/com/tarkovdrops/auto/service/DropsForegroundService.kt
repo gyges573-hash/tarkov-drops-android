@@ -440,100 +440,104 @@ class DropsForegroundService : LifecycleService() {
                                 ViewGroup.LayoutParams.MATCH_PARENT
                             )
                         )
-                        loadUrl(TwitchConfig.TWITCH_CAMPAIGNS_URL)
                     }
                 }
 
-                val js = TwitchScripts.checkTarkovCampaignJs(targetGame.jsMode, expandMatching = true)
-                var prevCampaignCount = -1
-                result = pollUntilReady(initialDelayMs = 3_000L, stepMs = 1_500L, maxAttempts = 5) {
-                    val r = evalWebViewJson(tempWebView, js)
-                    val cnt = r?.optInt("totalCampaigns", 0) ?: 0
-                    val stabilized = cnt > 0 && cnt == prevCampaignCount
-                    prevCampaignCount = cnt
-                    val ready = r != null && (
-                        r.optBoolean("loggedOut", false) ||
-                            r.optBoolean("active", false) ||
-                            stabilized
+                // Stage 1 (Fast Path, ~2.5s): Check live DropsEnabled streams directly on EFT / Arena directory first.
+                // Much faster than scrolling 60+ games on /drops/campaigns (especially when Korean 'ㅇ' sorts near the bottom).
+                var dirEftActive = false
+                var dirArenaActive = false
+                val checkEft = targetGame != TargetGame.ARENA_ONLY
+                val checkArena = targetGame != TargetGame.EFT_ONLY
+
+                if (checkEft) {
+                    withContext(Dispatchers.Main) {
+                        tempWebView.loadUrl(TwitchConfig.TARKOV_DROPS_DIRECTORY_URL)
+                    }
+                    val d = pollUntilReady(initialDelayMs = 1_800L, stepMs = 800L, maxAttempts = 4) {
+                        val j = evalWebViewJson(tempWebView, TwitchScripts.EXTRACT_CHANNELS_JS)
+                        val ready = j != null && (
+                            j.optBoolean("dropsLikelyActive", false) ||
+                                (j.optJSONArray("channels")?.length() ?: 0) >= 3
+                            )
+                        j to ready
+                    }
+                    if (d != null && d.optBoolean("dropsLikelyActive", false)) {
+                        dirEftActive = true
+                    }
+                }
+
+                if (!dirEftActive && checkArena) {
+                    withContext(Dispatchers.Main) {
+                        tempWebView.loadUrl(TwitchConfig.ARENA_DROPS_DIRECTORY_URL)
+                    }
+                    val d = pollUntilReady(initialDelayMs = 1_800L, stepMs = 800L, maxAttempts = 4) {
+                        val j = evalWebViewJson(tempWebView, TwitchScripts.EXTRACT_CHANNELS_JS)
+                        val ready = j != null && (
+                            j.optBoolean("dropsLikelyActive", false) ||
+                                (j.optJSONArray("channels")?.length() ?: 0) >= 2
+                            )
+                        j to ready
+                    }
+                    if (d != null && d.optBoolean("dropsLikelyActive", false)) {
+                        dirArenaActive = true
+                    }
+                }
+
+                if (dirEftActive || dirArenaActive) {
+                    result = JSONObject().apply {
+                        put("loggedOut", false)
+                        put("active", true)
+                        put("eftActive", dirEftActive)
+                        put("arenaActive", dirArenaActive)
+                        put("eftTitle", if (dirEftActive) "Escape from Tarkov DropsEnabled 라이브 감지" else "")
+                        put("arenaTitle", if (dirArenaActive) "Escape from Tarkov: Arena DropsEnabled 라이브 감지" else "")
+                        put("totalCampaigns", 0)
+                    }
+                } else {
+                    // Stage 2 (Fallback): Check /drops/campaigns directly (catches brand-new campaigns with few live streamers
+                    // and expands matching Tarkov/Arena accordions for exact schedule dates).
+                    withContext(Dispatchers.Main) {
+                        tempWebView.loadUrl(TwitchConfig.TWITCH_CAMPAIGNS_URL)
+                    }
+                    val js = TwitchScripts.checkTarkovCampaignJs(targetGame.jsMode, expandMatching = true)
+                    var prevCampaignCount = -1
+                    result = pollUntilReady(initialDelayMs = 2_200L, stepMs = 1_000L, maxAttempts = 4) {
+                        val r = evalWebViewJson(tempWebView, js)
+                        val cnt = r?.optInt("totalCampaigns", 0) ?: 0
+                        val stabilized = cnt > 0 && cnt == prevCampaignCount
+                        prevCampaignCount = cnt
+                        val ready = r != null && (
+                            r.optBoolean("loggedOut", false) ||
+                                r.optBoolean("active", false) ||
+                                stabilized
+                            )
+                        r to ready
+                    }
+                    if (result != null &&
+                        !result!!.optBoolean("active", false) &&
+                        !result!!.optBoolean("loggedOut", false)
+                    ) {
+                        val scrollJs = TwitchScripts.scrollTwitchContainersJs(2200)
+                        for (step in 0 until 3) {
+                            withContext(Dispatchers.Main) {
+                                tempWebView.evaluateJavascript(scrollJs, null)
+                            }
+                            delay(900L)
+                            val r2 = evalWebViewJson(tempWebView, js)
+                            if (r2 != null) {
+                                result = r2
+                                if (r2.optBoolean("active", false) || r2.optBoolean("loggedOut", false)) break
+                            }
+                        }
+                    }
+                    if (result != null && result!!.optBoolean("expandedJustNow", false)) {
+                        delay(1_100L)
+                        val expandedRes = evalWebViewJson(
+                            tempWebView,
+                            TwitchScripts.checkTarkovCampaignJs(targetGame.jsMode, expandMatching = false)
                         )
-                    r to ready
-                }
-                if (result != null &&
-                    !result!!.optBoolean("active", false) &&
-                    !result!!.optBoolean("loggedOut", false)
-                ) {
-                    // Scroll Twitch's actual SimpleBar/root-scroller container 3 steps to cover the full campaign list
-                    val scrollJs = TwitchScripts.scrollTwitchContainersJs(1400)
-                    for (step in 0 until 3) {
-                        withContext(Dispatchers.Main) {
-                            tempWebView.evaluateJavascript(scrollJs, null)
-                        }
-                        delay(1_200L)
-                        val r2 = evalWebViewJson(tempWebView, js)
-                        if (r2 != null) {
-                            result = r2
-                            if (r2.optBoolean("active", false) || r2.optBoolean("loggedOut", false)) break
-                        }
-                    }
-                }
-                // If we just clicked a collapsed Tarkov accordion, wait briefly and re-read expanded sub-campaign end dates
-                if (result != null && result!!.optBoolean("expandedJustNow", false)) {
-                    delay(1_300L)
-                    val expandedRes = evalWebViewJson(
-                        tempWebView,
-                        TwitchScripts.checkTarkovCampaignJs(targetGame.jsMode, expandMatching = false)
-                    )
-                    if (expandedRes != null) result = expandedRes
-                }
-
-                // Stage 2 cross-check: if /drops/campaigns missed Tarkov due to virtualized DOM/GQL timing,
-                // verify live DropsEnabled tag badges directly on the EFT / Arena directory (?sort=VIEWER_COUNT).
-                if (result == null ||
-                    (!result!!.optBoolean("active", false) && !result!!.optBoolean("loggedOut", false))
-                ) {
-                    var dirEftActive = false
-                    var dirArenaActive = false
-                    val checkEft = targetGame != TargetGame.ARENA_ONLY
-                    val checkArena = targetGame != TargetGame.EFT_ONLY
-
-                    if (checkEft) {
-                        withContext(Dispatchers.Main) {
-                            tempWebView.loadUrl(TwitchConfig.TARKOV_DROPS_DIRECTORY_URL)
-                        }
-                        val d = pollUntilReady(initialDelayMs = 2_500L, stepMs = 1_200L, maxAttempts = 4) {
-                            val j = evalWebViewJson(tempWebView, TwitchScripts.EXTRACT_CHANNELS_JS)
-                            val ready = j != null && (j.optJSONArray("channels")?.length() ?: 0) >= 3
-                            j to ready
-                        }
-                        if (d != null && d.optBoolean("dropsLikelyActive", false)) {
-                            dirEftActive = true
-                        }
-                    }
-
-                    if (!dirEftActive && checkArena) {
-                        withContext(Dispatchers.Main) {
-                            tempWebView.loadUrl(TwitchConfig.ARENA_DROPS_DIRECTORY_URL)
-                        }
-                        val d = pollUntilReady(initialDelayMs = 2_500L, stepMs = 1_200L, maxAttempts = 4) {
-                            val j = evalWebViewJson(tempWebView, TwitchScripts.EXTRACT_CHANNELS_JS)
-                            val ready = j != null && (j.optJSONArray("channels")?.length() ?: 0) >= 2
-                            j to ready
-                        }
-                        if (d != null && d.optBoolean("dropsLikelyActive", false)) {
-                            dirArenaActive = true
-                        }
-                    }
-
-                    if (dirEftActive || dirArenaActive) {
-                        result = JSONObject().apply {
-                            put("loggedOut", false)
-                            put("active", true)
-                            put("eftActive", dirEftActive)
-                            put("arenaActive", dirArenaActive)
-                            put("eftTitle", if (dirEftActive) "Escape from Tarkov DropsEnabled 라이브 감지" else "")
-                            put("arenaTitle", if (dirArenaActive) "Escape from Tarkov: Arena DropsEnabled 라이브 감지" else "")
-                            put("totalCampaigns", result?.optInt("totalCampaigns", 0) ?: 0)
-                        }
+                        if (expandedRes != null) result = expandedRes
                     }
                 }
             } finally {
@@ -752,7 +756,7 @@ class DropsForegroundService : LifecycleService() {
         }
 
         inventoryLoopJob = lifecycleScope.launch {
-            delay(20_000L)
+            delay(12_000L)
             while (isActive && currentMode == ServiceMode.WATCHING) {
                 if (networkAllowedFlow.value) {
                     checkInventoryNow(manual = false)
