@@ -376,6 +376,7 @@ class DropsForegroundService : LifecycleService() {
                     it.copy(
                         mode = ServiceMode.WAITING_FOR_DROPS,
                         currentChannel = "대기 중 (방송 OFF)",
+                        dropProgressText = "네트워크 대기 중 ($reason)",
                         playerState = "일시정지 · $reason"
                     )
                 }
@@ -742,6 +743,11 @@ class DropsForegroundService : LifecycleService() {
                 mode = ServiceMode.WATCHING,
                 needsLogin = false,
                 playerState = "채널 탐색 중",
+                dropProgressText = if (it.dropProgressText.contains("캠페인 조회")) {
+                    "시청 시작 · 드롭스 진행률 불러오는 중..."
+                } else {
+                    it.dropProgressText
+                },
                 perfStatsText = buildPerfSummary()
             )
         }
@@ -1360,11 +1366,6 @@ class DropsForegroundService : LifecycleService() {
         }
         if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)) {
             return false to "Wi-Fi 인증 필요"
-        }
-        // VPNs/Private DNS can omit NET_CAPABILITY_VALIDATED while working fine; enforce VALIDATED on non-VPN links
-        val isVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-        if (!isVpn && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
-            return false to "인터넷 응답 확인 중"
         }
         if (prefs.wifiOnly && !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
             return false to "Wi-Fi 대기 중"
