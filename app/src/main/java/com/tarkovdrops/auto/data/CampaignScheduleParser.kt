@@ -1,6 +1,8 @@
 package com.tarkovdrops.auto.data
 
 import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.OffsetDateTime
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
@@ -51,12 +53,27 @@ object CampaignScheduleParser {
         return earliest
     }
 
+    fun parseIsoTimestampMs(raw: String): Long? {
+        val trimmed = raw.trim()
+        if (trimmed.length < 18 || !trimmed.contains('T')) return null
+        return try {
+            Instant.parse(trimmed).toEpochMilli()
+        } catch (_: Exception) {
+            try {
+                OffsetDateTime.parse(trimmed).toInstant().toEpochMilli()
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
     internal fun parseEndTimestampMs(
         raw: String,
         nowMs: Long = System.currentTimeMillis(),
         defaultTz: TimeZone = TimeZone.getDefault()
     ): Long? {
         if (raw.isBlank()) return null
+        parseIsoTimestampMs(raw)?.let { return it }
         val tz = parseTimeZone(raw) ?: defaultTz
 
         val koMatches = koreanDateRegex.findAll(raw).toList()

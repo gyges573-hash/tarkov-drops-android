@@ -80,6 +80,29 @@ class CampaignScheduleParserTest {
     }
 
     @Test
+    fun parsesIso8601UtcTimestampFromTwitchGql() {
+        val now = kstMillis(2026, 12, 29, 16, 30)
+        // 2026-12-29T14:59:00Z == 2026-12-29 23:59 KST
+        val parsed = CampaignScheduleParser.parseEndTimestampMs(
+            "2026-12-29T14:59:00Z",
+            nowMs = now,
+            defaultTz = kst
+        )
+        assertEquals(kstMillis(2026, 12, 29, 23, 59), parsed)
+    }
+
+    @Test
+    fun parsesKoreanDashRangeFromCampaignsPage() {
+        val now = kstMillis(2026, 12, 29, 16, 30)
+        val parsed = CampaignScheduleParser.parseEndTimestampMs(
+            "12월 28일 (월) 오전 12:00 - 12월 29일 (화) 오후 11:59 GMT+9",
+            nowMs = now,
+            defaultTz = kst
+        )
+        assertEquals(kstMillis(2026, 12, 29, 23, 59), parsed)
+    }
+
+    @Test
     fun returnsNullForInvalidText() {
         val now = kstMillis(2026, 12, 29, 16, 30)
         assertNull(CampaignScheduleParser.parseEndTimestampMs("진행 중인 드롭스 없음", now, kst))

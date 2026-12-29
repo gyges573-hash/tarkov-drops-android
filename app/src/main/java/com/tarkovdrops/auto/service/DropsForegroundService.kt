@@ -1218,6 +1218,8 @@ class DropsForegroundService : LifecycleService() {
                             TwitchScripts.enforceUltraLightJs(stealthThrottleRaf = !prefs.showPreview),
                             null
                         )
+                    } else if (!isWatchView && isTwitchHost(url) && url?.contains("/drops/campaigns") == true) {
+                        view?.evaluateJavascript(TwitchScripts.INSTALL_CAMPAIGN_GQL_TAP_JS, null)
                     }
                 }
 
@@ -1229,6 +1231,8 @@ class DropsForegroundService : LifecycleService() {
                             TwitchScripts.enforceUltraLightJs(stealthThrottleRaf = !prefs.showPreview),
                             null
                         )
+                    } else if (!isWatchView && isTwitchHost(url) && url?.contains("/drops/campaigns") == true) {
+                        view?.evaluateJavascript(TwitchScripts.INSTALL_CAMPAIGN_GQL_TAP_JS, null)
                     }
                 }
 

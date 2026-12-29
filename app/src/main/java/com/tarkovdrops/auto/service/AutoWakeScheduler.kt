@@ -79,7 +79,8 @@ object AutoWakeScheduler {
         }
         val now = System.currentTimeMillis()
         val saved = prefs.nextAutoWakeMs
-        if (saved > now + 20_000L) {
+        val expectedNext = computeNextHalfHourSlotMs(now)
+        if (saved == expectedNext) {
             scheduleExactOrIdle(context, saved)
         } else {
             scheduleSmartNextWake(context)
@@ -95,14 +96,11 @@ object AutoWakeScheduler {
     }
 
     fun formatScheduleSummary(prefs: AppPrefs): String {
-        if (!prefs.autoWakeEnabled) return "꺼짐"
+        if (!prefs.autoWakeEnabled) return "꺼짐 (앱을 켜둘 때만 동작)"
         val ts = prefs.nextAutoWakeMs
-        if (ts <= System.currentTimeMillis()) {
-            val next = computeNextHalfHourSlotMs()
-            return "켜짐 · 다음 ${CampaignScheduleParser.formatShortDateTime(next)} (매시 :01/:31)"
-        }
-        val whenStr = CampaignScheduleParser.formatShortDateTime(ts)
-        return "다음 자동 기상 $whenStr (매시 :01/:31)"
+        val displayTs = if (ts > System.currentTimeMillis()) ts else computeNextHalfHourSlotMs()
+        val whenStr = CampaignScheduleParser.formatShortDateTime(displayTs)
+        return "자동 예약됨 · 다음 확인 $whenStr (매시 :01/:31 · 별도 설정 불필요)"
     }
 
     private fun scheduleExactOrIdle(context: Context, triggerAtMs: Long) {

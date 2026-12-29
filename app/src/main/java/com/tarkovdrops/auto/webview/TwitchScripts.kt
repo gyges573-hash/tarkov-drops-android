@@ -395,18 +395,33 @@ object TwitchScripts {
     }
 
     /**
-     * Scrolls Twitch's real scroll containers (SimpleBar / root-scroller) instead of window,
+     * Scrolls Twitch's real scroll containers (SimpleBar v5 .simplebar-content-wrapper,
+     * root-scroller, or any overflow-y:auto/scroll container) instead of window,
      * since Twitch desktop sets body overflow:hidden.
      */
     fun scrollTwitchContainersJs(deltaPx: Int): String = """
         (function() {
           try {
-            const els = Array.from(document.querySelectorAll(
-              '[data-a-target="root-scroller"], .simplebar-scroll-content, .scrollable-area, main'
-            ));
-            for (const el of els) {
-              if (el && el.scrollHeight > el.clientHeight + 20) {
+            const seen = new Set();
+            const scrollEl = (el) => {
+              if (!el || seen.has(el)) return;
+              seen.add(el);
+              if (el.scrollHeight > el.clientHeight + 20) {
                 el.scrollTop = (el.scrollTop || 0) + $deltaPx;
+              }
+            };
+            const known = document.querySelectorAll(
+              '.simplebar-content-wrapper, .simplebar-scroll-content, [data-a-target="root-scroller"], .scrollable-area, main'
+            );
+            for (const el of known) scrollEl(el);
+            const allDivs = document.querySelectorAll('div, section');
+            for (const el of allDivs) {
+              if (seen.has(el)) continue;
+              if (el.scrollHeight > el.clientHeight + 80 && el.clientHeight >= 200) {
+                const oy = window.getComputedStyle ? window.getComputedStyle(el).overflowY : '';
+                if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') {
+                  scrollEl(el);
+                }
               }
             }
             window.scrollBy(0, $deltaPx);
@@ -905,9 +920,105 @@ object TwitchScripts {
     }
 
     /**
+     * Passively taps Twitch's own read-only GQL responses (ViewerDropsDashboard / DropsCampaignDetails)
+     * as /drops/campaigns loads, capturing exact Tarkov & Arena campaign names and ISO-8601 startAt/endAt
+     * without modifying any request or needing to scroll 100+ DOM accordions.
+     */
+    val INSTALL_CAMPAIGN_GQL_TAP_JS: String = """
+        (function() {
+          try {
+            if (window.__tarkovCampaignGqlTapInstalled) return 'already';
+            window.__tarkovCampaignGqlTapInstalled = true;
+            window.__tarkovGqlCampaigns = window.__tarkovGqlCampaigns || [];
+            window.__tarkovGqlTotalCount = window.__tarkovGqlTotalCount || 0;
+            window.__tarkovGqlResponseSeen = false;
+
+            const classifyGqlGame = (slug, name, campName) => {
+              const s = (slug || '').toLowerCase();
+              const combined = ((name || '') + ' ' + (campName || '')).toLowerCase();
+              if (s.includes('escape-from-tarkov-arena') || /tarkov\s*[:\-]?\s*arena|타르코프\s*[:\-]?\s*아레나/.test(combined)) {
+                return 'arena';
+              }
+              if (s.includes('escape-from-tarkov') || /escape\s*from\s*tarkov|이스케이프\s*프롬\s*타르코프|battlestate\s*games|\btarkov\b|타르코프/.test(combined)) {
+                return 'eft';
+              }
+              return 'other';
+            };
+
+            const collectFromNode = (node, depth) => {
+              if (!node || depth > 8) return;
+              if (Array.isArray(node)) {
+                for (let i = 0; i < node.length; i++) collectFromNode(node[i], depth + 1);
+                return;
+              }
+              if (typeof node !== 'object') return;
+
+              if (Array.isArray(node.dropCampaigns)) {
+                if (node.dropCampaigns.length > window.__tarkovGqlTotalCount) {
+                  window.__tarkovGqlTotalCount = node.dropCampaigns.length;
+                }
+                window.__tarkovGqlResponseSeen = true;
+                for (const c of node.dropCampaigns) {
+                  if (!c || typeof c !== 'object') continue;
+                  const gSlug = (c.game && (c.game.slug || c.game.name)) || '';
+                  const gName = (c.game && (c.game.displayName || c.game.name)) || '';
+                  const cName = c.name || '';
+                  const gKey = classifyGqlGame(gSlug, gName, cName);
+                  if (gKey === 'eft' || gKey === 'arena') {
+                    const id = String(c.id || (gKey + ':' + cName + ':' + (c.endAt || '')));
+                    const exists = window.__tarkovGqlCampaigns.some(x => x.id === id);
+                    if (!exists) {
+                      window.__tarkovGqlCampaigns.push({
+                        id,
+                        gameKey: gKey,
+                        gameName: gName || (gKey === 'arena' ? 'Escape from Tarkov: Arena' : 'Escape from Tarkov'),
+                        name: cName || 'Drops Campaign',
+                        startAt: c.startAt || '',
+                        endAt: c.endAt || '',
+                        status: c.status || ''
+                      });
+                    }
+                  }
+                }
+              }
+
+              const keys = Object.keys(node);
+              for (let i = 0; i < keys.length; i++) {
+                const k = keys[i];
+                if (k === 'timeBasedDrops' || k === 'imageURL' || k === 'allow') continue;
+                const v = node[k];
+                if (v && typeof v === 'object') collectFromNode(v, depth + 1);
+              }
+            };
+
+            const origFetch = window.fetch;
+            if (typeof origFetch === 'function') {
+              window.fetch = function() {
+                const urlArg = arguments[0];
+                const urlStr = typeof urlArg === 'string' ? urlArg : (urlArg && urlArg.url ? urlArg.url : '');
+                const promise = origFetch.apply(this, arguments);
+                if (urlStr && urlStr.includes('gql.twitch.tv')) {
+                  promise.then((resp) => {
+                    try {
+                      if (!resp || !resp.ok) return;
+                      resp.clone().json().then((data) => {
+                        try { collectFromNode(data, 0); } catch (e) {}
+                      }).catch(() => {});
+                    } catch (e) {}
+                  }).catch(() => {});
+                }
+                return promise;
+              };
+            }
+          } catch (e) {}
+          return 'installed';
+        })();
+    """.trimIndent()
+
+    /**
      * Scans https://www.twitch.tv/drops/campaigns to detect whether Escape from Tarkov
      * and/or Escape from Tarkov: Arena official Drops campaigns are active.
-     * Also clicks matching collapsed campaign accordions to extract exact sub-campaign end dates.
+     * Combines passively captured GQL ViewerDropsDashboard data with DOM accordion inspection.
      */
     fun checkTarkovCampaignJs(targetMode: String, expandMatching: Boolean = true): String {
         val safeMode = org.json.JSONObject.quote(targetMode)
@@ -925,8 +1036,10 @@ object TwitchScripts {
             eftTitle: '',
             arenaTitle: '',
             expandedJustNow: false,
+            gqlReady: Boolean(window.__tarkovGqlResponseSeen),
+            gqlCampaigns: [],
             endTimeTexts: [],
-            totalCampaigns: 0
+            totalCampaigns: Number(window.__tarkovGqlTotalCount || 0)
           };
 
           try {
@@ -940,13 +1053,47 @@ object TwitchScripts {
               return JSON.stringify(out);
             }
 
+            // 1) Read passively captured GQL ViewerDropsDashboard campaigns first (instant, no scroll needed!)
+            const gqlList = Array.isArray(window.__tarkovGqlCampaigns) ? window.__tarkovGqlCampaigns : [];
+            const nowMs = Date.now();
+            for (const c of gqlList) {
+              if (!c || !matchesMode(c.gameKey, targetMode)) continue;
+              const statusUpper = String(c.status || '').toUpperCase();
+              const endMs = c.endAt ? Date.parse(c.endAt) : NaN;
+              const isExpired = statusUpper === 'EXPIRED' || (!isNaN(endMs) && endMs < nowMs - 60000);
+              if (isExpired) continue;
+              out.gqlCampaigns.push({
+                gameKey: c.gameKey,
+                gameName: c.gameName || '',
+                name: c.name || '',
+                startAt: c.startAt || '',
+                endAt: c.endAt || '',
+                status: statusUpper || 'ACTIVE'
+              });
+              if (c.endAt && out.endTimeTexts.indexOf(c.endAt) === -1) {
+                out.endTimeTexts.push(c.endAt);
+              }
+              if (statusUpper !== 'UPCOMING') {
+                if (c.gameKey === 'arena' && !out.arenaActive) {
+                  out.arenaActive = true;
+                  out.arenaTitle = (c.name || 'Escape from Tarkov: Arena').slice(0, 110);
+                } else if (c.gameKey === 'eft' && !out.eftActive) {
+                  out.eftActive = true;
+                  out.eftTitle = (c.name || 'Escape from Tarkov').slice(0, 110);
+                }
+              }
+            }
+
+            // 2) DOM inspection fallback (works even if GQL fired before hook or page used cached state)
             const accordions = Array.from(main.querySelectorAll('button[aria-expanded], .accordion-header, [data-test-selector*="DropsCampaign"], a[href*="escape-from-tarkov"]'));
-            out.totalCampaigns = accordions.length;
+            if (accordions.length > out.totalCampaigns) {
+              out.totalCampaigns = accordions.length;
+            }
 
             const collectDates = (rawTxt) => {
               const lines = (rawTxt || '').split('\n').map(s => s.replace(/\s+/g, ' ').trim());
               for (const line of lines) {
-                if (line.length > 160) continue;
+                if (line.length > 200) continue;
                 if (/\d{1,2}\s*월\s*\d{1,2}\s*일.*(?:\d{1,2}:\d{2})|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec).*(?:\d{1,2}:\d{2})/i.test(line)) {
                   if (out.endTimeTexts.indexOf(line) === -1 && out.endTimeTexts.length < 16) {
                     out.endTimeTexts.push(line);
@@ -968,10 +1115,15 @@ object TwitchScripts {
             };
 
             const inspectContainerForAccordionAndDates = (el) => {
+              try {
+                if (el && typeof el.scrollIntoView === 'function') {
+                  el.scrollIntoView({ block: 'center' });
+                }
+              } catch (e) {}
               let cur = el;
-              for (let k = 0; k < 5 && cur && cur !== main; k++) {
+              for (let k = 0; k < 6 && cur && cur !== main; k++) {
                 const t = cur.innerText || '';
-                if (t.length > 10000) break;
+                if (t.length > 14000) break;
                 collectDates(t);
                 if (expandMatching) {
                   const collapsedBtn = (cur.getAttribute && cur.getAttribute('aria-expanded') === 'false')
@@ -1004,7 +1156,7 @@ object TwitchScripts {
               for (const el of candidates) {
                 const href = el.getAttribute ? (el.getAttribute('href') || '') : '';
                 const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
-                if (href.includes('escape-from-tarkov') || (txt.length >= 4 && txt.length <= 160)) {
+                if (href.includes('escape-from-tarkov') || (txt.length >= 4 && txt.length <= 180)) {
                   const g = inspectText(href, txt);
                   if (matchesMode(g, targetMode)) {
                     inspectContainerForAccordionAndDates(el);
