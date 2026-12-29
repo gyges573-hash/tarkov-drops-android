@@ -691,7 +691,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:text="꺼져 있어도 새 드롭스 자동 기상 (예약 실행)"
+                    android:text="꺼져 있어도 자동 기상 (매시 :01 / :31 체크)"
                     android:textColor="@color/text_primary"
                     android:textSize="13sp" />
 
@@ -708,18 +708,9 @@
                         android:layout_height="wrap_content"
                         android:layout_marginEnd="8dp"
                         android:layout_weight="1"
-                        android:text="다음 자동 기상: 일정 확인 후 자동 예약"
+                        android:text="다음 자동 기상: 매시 :01 / :31 자동 체크"
                         android:textColor="@color/text_muted"
                         android:textSize="11sp" />
-
-                    <ProgressBar
-                        android:id="@+id/progressScheduleCheck"
-                        style="?android:attr/progressBarStyleSmall"
-                        android:layout_width="18dp"
-                        android:layout_height="18dp"
-                        android:layout_marginEnd="6dp"
-                        android:indeterminate="true"
-                        android:visibility="gone" />
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/btnCheckSchedule"
@@ -730,7 +721,7 @@
                         android:insetBottom="0dp"
                         android:minWidth="0dp"
                         android:paddingHorizontal="10dp"
-                        android:text="일정 확인"
+                        android:text="일정 보기"
                         android:textSize="11sp" />
                 </LinearLayout>
 

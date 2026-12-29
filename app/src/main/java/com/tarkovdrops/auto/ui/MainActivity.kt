@@ -84,7 +84,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private lateinit var prefs: AppPrefs
     private var bsgCheckJob: Job? = null
-    private var scheduleCheckJob: Job? = null
     private var updateCheckJob: Job? = null
 
     private var guidedPermFlowActive = false
@@ -179,7 +178,6 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         bsgCheckJob?.cancel()
-        scheduleCheckJob?.cancel()
         updateCheckJob?.cancel()
         super.onDestroy()
     }
@@ -233,8 +231,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnCheckSchedule.setOnClickListener {
-            if (!ensureLoggedIn()) return@setOnClickListener
-            runScheduleCheck()
+            openTwitchCustomTab(TwitchConfig.TWITCH_CAMPAIGNS_URL, trackInventoryReturn = false)
         }
 
         binding.switchWifiOnly.isChecked = prefs.wifiOnly
@@ -725,169 +722,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun runScheduleCheck() {
-        if (scheduleCheckJob?.isActive == true) return
-        binding.btnCheckSchedule.isEnabled = false
-        binding.btnCheckSchedule.text = "확인 중"
-        binding.progressScheduleCheck.visibility = View.VISIBLE
-        binding.tvAutoWakeSchedule.text = "트위치 드롭스 일정 조회 중..."
-        DropsStateRepository.log("드롭스 일정 수동 확인 중")
-
-        scheduleCheckJob = lifecycleScope.launch {
-            val rootView = findViewById<ViewGroup>(android.R.id.content)
-            var tempWv: BackgroundWebView? = null
-            val targetMode = prefs.targetGame.jsMode
-            val foundDates = mutableListOf<String>()
-            var loggedOut = false
-
-            try {
-                tempWv = withContext(Dispatchers.Main) {
-                    BackgroundWebView(this@MainActivity).apply {
-                        setStealthImageBlocking(true)
-                        setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
-                        isClickable = false
-                        isFocusable = false
-                        isFocusableInTouchMode = false
-                        webViewClient = object : WebViewClient() {
-                            override fun shouldInterceptRequest(
-                                view: WebView?,
-                                request: WebResourceRequest?
-                            ): WebResourceResponse? =
-                                ResourceBlocker.shouldBlock(request, allowPreviewImages = false)
-                        }
-                        // Add at index 0 BEHIND the opaque main ScrollView so touches/scrolling NEVER freeze!
-                        rootView.addView(this, 0, FrameLayout.LayoutParams(1080, 1920))
-                        loadUrl(TwitchConfig.TWITCH_INVENTORY_URL)
-                    }
-                }
-
-                // 1) Fast path: check /drops/inventory first for exact active campaign end dates
-                delay(3_200L)
-                val invJs = TwitchScripts.scanInventoryJs(targetMode)
-                repeat(4) { idx ->
-                    val r = evalJson(tempWv, invJs)
-                    if (r?.optBoolean("loggedOut", false) == true) {
-                        loggedOut = true
-                        return@repeat
-                    }
-                    r?.optJSONArray("endTimeTexts")?.let { arr ->
-                        for (i in 0 until arr.length()) {
-                            val s = arr.optString(i).trim()
-                            if (s.isNotEmpty() && !foundDates.contains(s)) foundDates.add(s)
-                        }
-                    }
-                    if (foundDates.isNotEmpty() || idx >= 3) return@repeat
-                    delay(1_200L)
-                }
-
-                // 2) Fallback: check /drops/campaigns and expand matching Tarkov/Arena accordion
-                if (!loggedOut && foundDates.isEmpty()) {
-                    withContext(Dispatchers.Main) {
-                        tempWv.loadUrl(TwitchConfig.TWITCH_CAMPAIGNS_URL)
-                    }
-                    delay(3_200L)
-                    val campJs = TwitchScripts.checkTarkovCampaignJs(targetMode, expandMatching = true)
-                    var expanded = false
-                    for (step in 0 until 7) {
-                        val r = evalJson(tempWv, campJs)
-                        if (r?.optBoolean("loggedOut", false) == true) {
-                            loggedOut = true
-                            break
-                        }
-                        if (r?.optBoolean("expandedJustNow", false) == true) {
-                            expanded = true
-                            delay(1_300L)
-                            val rExp = evalJson(
-                                tempWv,
-                                TwitchScripts.checkTarkovCampaignJs(targetMode, expandMatching = false)
-                            )
-                            rExp?.optJSONArray("endTimeTexts")?.let { arr ->
-                                for (i in 0 until arr.length()) {
-                                    val s = arr.optString(i).trim()
-                                    if (s.isNotEmpty() && !foundDates.contains(s)) foundDates.add(s)
-                                }
-                            }
-                        }
-                        r?.optJSONArray("endTimeTexts")?.let { arr ->
-                            for (i in 0 until arr.length()) {
-                                val s = arr.optString(i).trim()
-                                if (s.isNotEmpty() && !foundDates.contains(s)) foundDates.add(s)
-                            }
-                        }
-                        if (foundDates.isNotEmpty() || expanded) break
-                        withContext(Dispatchers.Main) {
-                            tempWv.evaluateJavascript(TwitchScripts.scrollTwitchContainersJs(2400), null)
-                        }
-                        delay(1_000L)
-                    }
-                }
-            } finally {
-                withContext(Dispatchers.Main) {
-                    tempWv?.let { wv ->
-                        try {
-                            wv.stopLoading()
-                            wv.loadUrl("about:blank")
-                            rootView.removeView(wv)
-                            wv.destroy()
-                        } catch (_: Exception) {
-                        }
-                    }
-                    binding.btnCheckSchedule.isEnabled = true
-                    binding.btnCheckSchedule.text = "일정 확인"
-                    binding.progressScheduleCheck.visibility = View.GONE
-                }
-            }
-
-            if (loggedOut) {
-                DropsStateRepository.log("일정 확인 실패 · 트위치 재로그인 필요")
-                Toast.makeText(this@MainActivity, "트위치 재로그인이 필요합니다.", Toast.LENGTH_SHORT).show()
-                refreshAutoWakeUi()
-                return@launch
-            }
-
-            val earliestEnd = CampaignScheduleParser.findEarliestFutureEndMs(foundDates)
-            if (earliestEnd != null) {
-                prefs.knownCampaignEndMs = earliestEnd
-                val endStr = CampaignScheduleParser.formatShortDateTime(earliestEnd)
-                val wakeMs = if (prefs.autoWakeEnabled) {
-                    AutoWakeScheduler.scheduleSmartNextWake(this@MainActivity, "캠페인 갱신 직후")
-                } else {
-                    0L
-                }
-                val wakeStr = if (wakeMs > 0L) CampaignScheduleParser.formatShortDateTime(wakeMs) else "꺼짐"
-                DropsStateRepository.log("일정 확인 완료: ${endStr}까지 자동 시청 (다음 기상: $wakeStr)")
-                if (DropsStateRepository.state.value.isRunning) {
-                    sendServiceAction(DropsForegroundService.ACTION_REFRESH_NOTIFICATION)
-                }
-                refreshAutoWakeUi()
-
-                val msg = buildString {
-                    append("가장 가까운 종료 시각: $endStr\n")
-                    append("다음 자동 기상 예정: $wakeStr\n")
-                    if (foundDates.isNotEmpty()) {
-                        append("\n감지된 트위치 일정:\n")
-                        for (line in foundDates.take(5)) {
-                            append("• ").append(line).append("\n")
-                        }
-                    }
-                }.trim()
-                MaterialAlertDialogBuilder(this@MainActivity)
-                    .setTitle("드롭스 일정 확인 완료")
-                    .setMessage(msg)
-                    .setPositiveButton("확인", null)
-                    .show()
-            } else {
-                DropsStateRepository.log("진행 중인 [${prefs.targetGame.shortBadge}] 드롭스 일정을 찾지 못했습니다")
-                Toast.makeText(
-                    this@MainActivity,
-                    "현재 진행 중인 [${prefs.targetGame.shortBadge}] 일정을 찾지 못했습니다.",
-                    Toast.LENGTH_LONG
-                ).show()
-                refreshAutoWakeUi()
-            }
-        }
-    }
-
     private fun refreshAutoWakeUi() {
         val summary = AutoWakeScheduler.formatScheduleSummary(prefs)
         val endMs = prefs.knownCampaignEndMs
@@ -1151,8 +985,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openInventoryCustomTab() {
-        openedInventoryTab = true
-        val uri = Uri.parse(TwitchConfig.TWITCH_INVENTORY_URL)
+        openTwitchCustomTab(TwitchConfig.TWITCH_INVENTORY_URL, trackInventoryReturn = true)
+    }
+
+    private fun openTwitchCustomTab(url: String, trackInventoryReturn: Boolean) {
+        if (trackInventoryReturn) openedInventoryTab = true
+        val uri = Uri.parse(url)
         try {
             val sheetHeight = (resources.displayMetrics.heightPixels * 0.84f).toInt()
             val toolbarColor = ContextCompat.getColor(this, R.color.bg_card)
@@ -1168,7 +1006,7 @@ class MainActivity : AppCompatActivity() {
                 .build()
             customTabsIntent.launchUrl(this, uri)
         } catch (_: Exception) {
-            openExternalUrl(TwitchConfig.TWITCH_INVENTORY_URL)
+            openExternalUrl(url)
         }
     }
 

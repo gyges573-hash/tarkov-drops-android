@@ -57,6 +57,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -110,12 +111,14 @@ class DropsForegroundService : LifecycleService() {
     private var stallCount: Int = 0
     @Volatile
     private var isHealthyStreaming: Boolean = false
+    private var firstHealthyStreamAtMs: Long = 0L
     private var currentInventoryIntervalMs: Long = INVENTORY_NORMAL_MS
     private var emptyInventoryChecks: Int = 0
     private var loginAlertSent: Boolean = false
     private var lastReadyToClaimAlertCount: Int = 0
     private var peakTotalDropCount: Int = 0
     private var allDoneConfirmStreak: Int = 0
+    private var lastAllDoneConfirmAtMs: Long = 0L
     private var pausedAfterAllDropsCompleted: Boolean = false
     private var completedCampaignSignature: String = ""
     private var pausedNetworkReason: String = ""
@@ -325,6 +328,8 @@ class DropsForegroundService : LifecycleService() {
         emptyInventoryChecks = 0
         peakTotalDropCount = 0
         allDoneConfirmStreak = 0
+        lastAllDoneConfirmAtMs = 0L
+        firstHealthyStreamAtMs = 0L
         pausedAfterAllDropsCompleted = false
         completedCampaignSignature = ""
         pausedNetworkReason = ""
@@ -601,18 +606,16 @@ class DropsForegroundService : LifecycleService() {
                 arenaTitle.takeIf { it.isNotBlank() && targetGame != TargetGame.EFT_ONLY }?.let { "[아레나] $it" }
             ).joinToString(" / ").ifBlank { "$detectedLabel 드롭스" }
 
-            // During cold auto-wake check, skip restarting only if we are STILL before the completed campaign's end time
-            // AND /drops/inventory has 0 uncompleted drops left. Once the completed campaign end time has passed (e.g. Day 3 00:03),
-            // allow immediate start!
-            if (!allowStartIfAlreadyCompletedSig && completedCampaignSignature.isNotBlank()) {
+            // During cold auto-wake check (:01/:31), skip restarting if today's drops were ALREADY completed
+            // (same local calendar day OR still before completedCampaignEndMs) AND inventory has 0 uncompleted drops.
+            // As soon as midnight passes (e.g. 00:01 next day) or a new in-progress drop appears, start immediately!
+            val todayKey = LocalDate.now().toString()
+            val completedSameDay = prefs.completedDayKey.isNotBlank() && prefs.completedDayKey == todayKey
+            if (!allowStartIfAlreadyCompletedSig && (completedCampaignSignature.isNotBlank() || completedSameDay)) {
                 val now = System.currentTimeMillis()
                 val completedEnd = prefs.completedCampaignEndMs
                 val stillInsideCompletedWindow = completedEnd > now + 60_000L
-                val sameAsCompleted =
-                    (eftTitle.isNotBlank() && completedCampaignSignature.contains(eftTitle.take(40), ignoreCase = true)) ||
-                        (arenaTitle.isNotBlank() && completedCampaignSignature.contains(arenaTitle.take(40), ignoreCase = true))
-                if (stillInsideCompletedWindow || (completedEnd == 0L && sameAsCompleted)) {
-                    // Verify via inventory whether any new watchable drop actually appeared
+                if (completedSameDay || stillInsideCompletedWindow) {
                     var hasNewInProgress = false
                     withScanViewport {
                         var invWv: BackgroundWebView? = null
@@ -634,9 +637,13 @@ class DropsForegroundService : LifecycleService() {
                                 }
                             }
                             val invJs = TwitchScripts.scanInventoryJs(targetGame.jsMode)
-                            val invRes = pollUntilReady(initialDelayMs = 3_500L, stepMs = 1_500L, maxAttempts = 4) {
+                            val invRes = pollUntilReady(initialDelayMs = 3_000L, stepMs = 1_200L, maxAttempts = 4) {
                                 val r = evalWebViewJson(invWv, invJs)
-                                val ready = r != null && (r.optBoolean("targetFound", false) || r.optBoolean("loggedOut", false))
+                                val ready = r != null && (
+                                    r.optBoolean("targetFound", false) ||
+                                        r.optBoolean("pageLoaded", false) ||
+                                        r.optBoolean("loggedOut", false)
+                                    )
                                 r to ready
                             }
                             recordCampaignEndDates(invRes)
@@ -656,13 +663,14 @@ class DropsForegroundService : LifecycleService() {
                         }
                     }
                     if (!hasNewInProgress) {
-                        DropsStateRepository.log("예약 확인: 이미 완료한 캠페인 기간 유지 중 -> 다음 갱신까지 절전 대기")
+                        DropsStateRepository.log("예약 확인: 오늘 드롭스 이미 완료됨 -> 다음 :01/:31까지 절전 대기")
                         return@withLock CampaignCheckOutcome.INACTIVE
                     }
                 }
-                // Rollover passed or new watchable drop found -> clear completed lock!
+                // New calendar day (e.g. 00:01) or new watchable drop detected -> clear completed lock!
                 prefs.completedCampaignSignature = ""
                 prefs.completedCampaignEndMs = 0L
+                prefs.completedDayKey = ""
                 completedCampaignSignature = ""
             }
 
@@ -736,6 +744,9 @@ class DropsForegroundService : LifecycleService() {
         stallCount = 0
         lastVideoTime = -1.0
         isHealthyStreaming = false
+        firstHealthyStreamAtMs = 0L
+        allDoneConfirmStreak = 0
+        lastAllDoneConfirmAtMs = 0L
         currentInventoryIntervalMs = INVENTORY_NORMAL_MS
 
         DropsStateRepository.update {
@@ -1665,6 +1676,9 @@ class DropsForegroundService : LifecycleService() {
         if (progressed) {
             lastVideoTime = currentTime
             stallCount = 0
+            if (firstHealthyStreamAtMs == 0L) {
+                firstHealthyStreamAtMs = System.currentTimeMillis()
+            }
             isHealthyStreaming = true
             DropsStateRepository.update {
                 it.copy(
@@ -1760,7 +1774,7 @@ class DropsForegroundService : LifecycleService() {
                     !result.optBoolean("targetFound", false) &&
                     !result.optBoolean("loggedOut", false)
                 ) {
-                    val scrollJs = TwitchScripts.scrollTwitchContainersJs(900)
+                    val scrollJs = TwitchScripts.scrollTwitchContainersJs(1600)
                     withContext(Dispatchers.Main) {
                         tempWebView.evaluateJavascript(scrollJs, null)
                     }
@@ -1855,11 +1869,23 @@ class DropsForegroundService : LifecycleService() {
                 val effectiveTotal = if (rawTotal > 0) rawTotal else peakTotalDropCount
                 val effectiveCompleted = rawCompleted.coerceAtMost(effectiveTotal.coerceAtLeast(rawCompleted))
 
+                val finalReadyCount = readyNames.size
+                val nowMs = System.currentTimeMillis()
+                val healthyElapsedMs = if (firstHealthyStreamAtMs > 0L) nowMs - firstHealthyStreamAtMs else 0L
+                val emptyActiveInventory = pageLoaded &&
+                    !targetFound &&
+                    inProgressCount == 0 &&
+                    finalReadyCount == 0
+
                 if (targetFound || readyToClaim > 0) {
                     emptyInventoryChecks = 0
                 } else {
                     emptyInventoryChecks += 1
-                    if (emptyInventoryChecks >= 3) {
+                    // Avoid infinite watch-restart loops when inventory is confirmed loaded & empty;
+                    // alreadyAllClaimedToday below handles clean watch-stop + sleep instead.
+                    if (!emptyActiveInventory && emptyInventoryChecks >= 3) {
+                        shouldRecheckCampaignEnded = true
+                    } else if (emptyInventoryChecks >= 6) {
                         shouldRecheckCampaignEnded = true
                     }
                 }
@@ -1878,17 +1904,14 @@ class DropsForegroundService : LifecycleService() {
 
                 currentInventoryIntervalMs = when {
                     maxPct >= 90 -> INVENTORY_NEAR_COMPLETE_MS
+                    emptyActiveInventory -> 60_000L
                     targetFound -> INVENTORY_NORMAL_MS
                     else -> INVENTORY_IDLE_MS
                 }
 
-                val finalReadyCount = readyNames.size
-                val alreadyAllClaimedToday = pageLoaded &&
-                    !targetFound &&
-                    inProgressCount == 0 &&
-                    finalReadyCount == 0 &&
-                    claimedNames.isNotEmpty() &&
-                    isHealthyStreaming
+                val alreadyAllClaimedToday = emptyActiveInventory &&
+                    isHealthyStreaming &&
+                    healthyElapsedMs >= 45_000L
 
                 val looksAllCompleted = (
                     targetFound &&
@@ -1900,17 +1923,22 @@ class DropsForegroundService : LifecycleService() {
                     ) || alreadyAllClaimedToday
 
                 if (looksAllCompleted) {
-                    allDoneConfirmStreak += 1
+                    if (allDoneConfirmStreak == 0 || (nowMs - lastAllDoneConfirmAtMs) >= 45_000L) {
+                        allDoneConfirmStreak += 1
+                        lastAllDoneConfirmAtMs = nowMs
+                    }
                 } else {
                     allDoneConfirmStreak = 0
+                    lastAllDoneConfirmAtMs = 0L
                 }
-                // Require 2 consecutive independent checks before stopping stream to prevent false alarms
+                // Require 2 consecutive independent checks spaced >=45s apart before stopping stream
                 val allCompletedNow = looksAllCompleted && allDoneConfirmStreak >= 2
                 if (looksAllCompleted && !allCompletedNow) {
                     currentInventoryIntervalMs = 60_000L
                     DropsStateRepository.log(
                         if (alreadyAllClaimedToday) {
-                            "진행 중 드롭스 없음 (수령 완료 ${claimedNames.size}개 확인) -> 1분 후 재확인 후 시청 중단"
+                            val claimedTag = if (claimedNames.isNotEmpty()) " (수령 완료 ${claimedNames.size}개 확인)" else ""
+                            "진행 중인 드롭스 없음$claimedTag -> 1분 후 재확인 후 시청 중단"
                         } else {
                             "전체 달성 후보 감지 -> 1분 후 재확인 후 시청 중단 여부 결정"
                         }
@@ -1969,12 +1997,15 @@ class DropsForegroundService : LifecycleService() {
                             append("• ").append(summaries.optString(i))
                         }
                     } else if (finalReadyCount == 0 && effectiveTotal == 0) {
-                        if (targetFound) {
-                            append("[${targetGame.shortBadge}] 드롭스 진행률 집계 중")
-                        } else if (claimedNames.isNotEmpty()) {
-                            append("현재 받을 수 있는 진행 중 드롭스 없음 (수령 완료 ${claimedNames.size}개 확인)")
-                        } else {
-                            append("진행 중인 [${targetGame.shortBadge}] 드롭스 없음")
+                        val claimedTag = if (claimedNames.isNotEmpty()) " (수령 완료 ${claimedNames.size}개 확인)" else ""
+                        when {
+                            targetFound -> append("[${targetGame.shortBadge}] 드롭스 진행률 집계 중")
+                            alreadyAllClaimedToday && !allCompletedNow ->
+                                append("진행 중인 [${targetGame.shortBadge}] 드롭스 없음$claimedTag · 1분 후 재확인 후 시청 중단")
+                            emptyActiveInventory ->
+                                append("진행 중인 [${targetGame.shortBadge}] 드롭스 없음$claimedTag · 1분 후 재확인")
+                            else ->
+                                append("진행 중인 [${targetGame.shortBadge}] 드롭스 없음$claimedTag")
                         }
                     }
                 }
@@ -2054,11 +2085,17 @@ class DropsForegroundService : LifecycleService() {
         completedCampaignSignature = campaignSignature
         prefs.completedCampaignSignature = campaignSignature
         prefs.completedCampaignEndMs = prefs.knownCampaignEndMs
+        prefs.completedDayKey = LocalDate.now().toString()
         lastCheckTimeStr = formatTimeOffset(0L)
         nextCheckTimeStr = formatTimeOffset(CAMPAIGN_POLL_INTERVAL_MS)
         applyOverlayMode()
 
-        val ratioText = if (total > 0) "$completed / ${total}개" else "${readyNames.size}개"
+        val noActiveDropsMode = total == 0 && readyNames.isEmpty()
+        val ratioText = when {
+            total > 0 -> "$completed / ${total}개"
+            readyNames.isNotEmpty() -> "${readyNames.size}개"
+            else -> "진행 중 없음"
+        }
         val readySummary = if (readyNames.isNotEmpty()) {
             "수령 대기 ${readyNames.size}개: ${readyNames.take(3).joinToString(", ")}" +
                 if (readyNames.size > 3) " 외 ${readyNames.size - 3}개" else ""
@@ -2066,18 +2103,48 @@ class DropsForegroundService : LifecycleService() {
             "현재 수령 대기 중인 드롭스 없음"
         }
 
-        // If auto-wake is enabled, schedule an OS alarm for next campaign rollover (e.g. 00:03)
+        // If auto-wake is enabled, schedule an OS alarm for the next :01/:31 slot
         // and shut down the foreground service cleanly (0% idle battery!)
         if (prefs.autoWakeEnabled) {
             val wakeMs = AutoWakeScheduler.scheduleSmartNextWake(this, "다음 드롭스 갱신")
             val wakeStr = CampaignScheduleParser.formatShortDateTime(wakeMs)
-            DropsStateRepository.log("전체 달성 완료 ($ratioText) -> 절전 종료 (자동 기상 예약: $wakeStr)")
+            val logMsg = if (noActiveDropsMode) {
+                "진행 중인 드롭스 없음 확인 -> 시청 중단 · 절전 종료 (자동 기상 예약: $wakeStr)"
+            } else {
+                "전체 달성 완료 ($ratioText) -> 절전 종료 (자동 기상 예약: $wakeStr)"
+            }
+            val channelLabel = if (noActiveDropsMode) "시청 중단 (진행 중 드롭스 없음)" else "시청 중단 (전체 달성)"
+            val playerLabel = if (noActiveDropsMode) {
+                "진행 중 드롭스 없음 · 다음 자동 기상 $wakeStr"
+            } else {
+                "전체 달성 완료 · 다음 자동 기상 $wakeStr"
+            }
+            val progressDesc = if (noActiveDropsMode) {
+                "현재 받을 수 있는 진행 중 드롭스가 없어 시청을 중단했습니다.\n다음 자동 기상($wakeStr)에 새 드롭스를 확인합니다."
+            } else {
+                "받을 수 있는 드롭스를 모두 달성했습니다 ($ratioText)\n$readySummary"
+            }
+            val notifTitle = if (noActiveDropsMode) {
+                "진행 중인 드롭스 없음 · 시청 중단"
+            } else {
+                "드롭스 전체 달성 완료 ($ratioText) · 시청 중단"
+            }
+            val notifBody = when {
+                noActiveDropsMode ->
+                    "오늘 받을 수 있는 진행 중 드롭스가 없어 시청을 중단했습니다 · $wakeStr 에 새 드롭스를 확인합니다."
+                readyNames.isNotEmpty() ->
+                    "수령 대기 ${readyNames.size}개를 받아주세요 · $wakeStr 에 자동으로 다시 켜져 새 드롭스를 확인합니다."
+                else ->
+                    "시청을 중단했습니다 · $wakeStr 에 자동으로 다시 켜져 새 드롭스를 확인합니다."
+            }
+
+            DropsStateRepository.log(logMsg)
             DropsStateRepository.update {
                 it.copy(
                     mode = ServiceMode.IDLE,
-                    currentChannel = "시청 중단 (전체 달성)",
-                    playerState = "전체 달성 완료 · 다음 자동 기상 $wakeStr",
-                    dropProgressText = "받을 수 있는 드롭스를 모두 달성했습니다 ($ratioText)\n$readySummary",
+                    currentChannel = channelLabel,
+                    playerState = playerLabel,
+                    dropProgressText = progressDesc,
                     readyToClaimCount = readyNames.size,
                     readyDropNames = readyNames,
                     completedDropCount = completed,
@@ -2089,25 +2156,35 @@ class DropsForegroundService : LifecycleService() {
             }
             postAlertNotification(
                 NOTIFICATION_ID_CLAIMED,
-                "드롭스 전체 달성 완료 ($ratioText) · 시청 중단",
-                if (readyNames.isNotEmpty()) {
-                    "수령 대기 ${readyNames.size}개를 받아주세요 · $wakeStr 에 자동으로 다시 켜져 새 드롭스를 확인합니다."
-                } else {
-                    "시청을 중단했습니다 · $wakeStr 에 자동으로 다시 켜져 새 드롭스를 확인합니다."
-                },
-                openInventoryPopup = true
+                notifTitle,
+                notifBody,
+                openInventoryPopup = readyNames.isNotEmpty()
             )
             stopSelf()
             return
         }
 
-        DropsStateRepository.log("전체 달성 완료 ($ratioText) -> 시청 중단 · 새 드롭스 대기 전환")
+        DropsStateRepository.log(
+            if (noActiveDropsMode) {
+                "진행 중인 드롭스 없음 확인 -> 시청 중단 · 새 드롭스 대기 전환"
+            } else {
+                "전체 달성 완료 ($ratioText) -> 시청 중단 · 새 드롭스 대기 전환"
+            }
+        )
         DropsStateRepository.update {
             it.copy(
                 mode = ServiceMode.WAITING_FOR_DROPS,
-                currentChannel = "시청 중단 (전체 달성)",
-                playerState = "전체 달성 완료 · 다음 드롭스 확인 $nextCheckTimeStr",
-                dropProgressText = "받을 수 있는 드롭스를 모두 달성했습니다 ($ratioText)\n$readySummary",
+                currentChannel = if (noActiveDropsMode) "시청 중단 (진행 중 드롭스 없음)" else "시청 중단 (전체 달성)",
+                playerState = if (noActiveDropsMode) {
+                    "진행 중 드롭스 없음 · 다음 확인 $nextCheckTimeStr"
+                } else {
+                    "전체 달성 완료 · 다음 드롭스 확인 $nextCheckTimeStr"
+                },
+                dropProgressText = if (noActiveDropsMode) {
+                    "현재 받을 수 있는 진행 중 드롭스가 없어 시청을 중단했습니다.\n10분마다 새 드롭스를 확인합니다."
+                } else {
+                    "받을 수 있는 드롭스를 모두 달성했습니다 ($ratioText)\n$readySummary"
+                },
                 readyToClaimCount = readyNames.size,
                 readyDropNames = readyNames,
                 completedDropCount = completed,
@@ -2121,13 +2198,16 @@ class DropsForegroundService : LifecycleService() {
 
         postAlertNotification(
             NOTIFICATION_ID_CLAIMED,
-            "드롭스 전체 달성 완료 ($ratioText) · 시청 중단",
-            if (readyNames.isNotEmpty()) {
-                "수령 대기 ${readyNames.size}개를 트위치에서 받아주세요 · 새 드롭스 시작 시 자동 재개됩니다."
-            } else {
-                "시청을 중단했습니다 · 새 드롭스 시작 시 자동으로 시청을 재개합니다."
+            if (noActiveDropsMode) "진행 중인 드롭스 없음 · 시청 중단" else "드롭스 전체 달성 완료 ($ratioText) · 시청 중단",
+            when {
+                noActiveDropsMode ->
+                    "받을 수 있는 진행 중 드롭스가 없어 시청을 중단했습니다 · 새 드롭스 시작 시 자동으로 재개됩니다."
+                readyNames.isNotEmpty() ->
+                    "수령 대기 ${readyNames.size}개를 트위치에서 받아주세요 · 새 드롭스 시작 시 자동 재개됩니다."
+                else ->
+                    "시청을 중단했습니다 · 새 드롭스 시작 시 자동으로 시청을 재개합니다."
             },
-            openInventoryPopup = true
+            openInventoryPopup = readyNames.isNotEmpty()
         )
 
         campaignWaitJob = lifecycleScope.launch {

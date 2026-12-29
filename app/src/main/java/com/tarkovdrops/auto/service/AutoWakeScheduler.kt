@@ -7,19 +7,52 @@ import android.content.Intent
 import android.os.Build
 import com.tarkovdrops.auto.data.AppPrefs
 import com.tarkovdrops.auto.data.CampaignScheduleParser
+import java.util.Calendar
+import java.util.TimeZone
 
 /**
- * Schedules zero-battery OS-level AlarmManager wakeups so the app can automatically
- * start watching when a new Drops day/campaign begins even while the app is completely closed.
+ * Schedules zero-battery OS-level AlarmManager wakeups aligned to Twitch's exact :00 / :30
+ * Drops rollover schedule — waking at :01 and :31 of every hour (00:01, 00:31, 01:01, 01:31, ...).
  */
 object AutoWakeScheduler {
 
     const val ACTION_AUTO_WAKE = "com.tarkovdrops.auto.ACTION_AUTO_WAKE"
 
     private const val REQUEST_CODE_WAKE = 4101
-    private const val CAMPAIGN_ROLLOVER_BUFFER_MS = 4 * 60 * 1000L // +4m after end (e.g. 23:59 -> 00:03)
-    private const val PERIODIC_STANDBY_INTERVAL_MS = 60 * 60 * 1000L // 1h standby check when no end time is known
-    private const val MIN_DELAY_MS = 3 * 60 * 1000L
+
+    /**
+     * Computes the next :01 or :31 clock-aligned wake timestamp strictly after [nowMs].
+     * Examples:
+     *  - 00:00:10 -> 00:01:00
+     *  - 00:01:00 -> 00:31:00
+     *  - 00:30:20 -> 00:31:00
+     *  - 00:31:00 -> 01:01:00
+     *  - 23:31:00 -> next day 00:01:00
+     */
+    internal fun computeNextHalfHourSlotMs(
+        nowMs: Long = System.currentTimeMillis(),
+        tz: TimeZone = TimeZone.getDefault()
+    ): Long {
+        val cal = Calendar.getInstance(tz).apply {
+            timeInMillis = nowMs
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val min = cal.get(Calendar.MINUTE)
+        when {
+            min < 1 -> cal.set(Calendar.MINUTE, 1)
+            min < 31 -> cal.set(Calendar.MINUTE, 31)
+            else -> {
+                cal.add(Calendar.HOUR_OF_DAY, 1)
+                cal.set(Calendar.MINUTE, 1)
+            }
+        }
+        // Ensure at least 20 seconds in the future so an alarm firing at 00:00:59 doesn't re-fire instantly
+        if (cal.timeInMillis <= nowMs + 20_000L) {
+            cal.add(Calendar.MINUTE, 30)
+        }
+        return cal.timeInMillis
+    }
 
     fun scheduleSmartNextWake(context: Context, reasonOverride: String? = null): Long {
         val prefs = AppPrefs(context)
@@ -29,25 +62,13 @@ object AutoWakeScheduler {
         }
 
         val now = System.currentTimeMillis()
-        val knownEnd = prefs.knownCampaignEndMs
-        val (triggerAtMs, reason) = if (knownEnd > now + 60_000L) {
-            val rolloverWake = knownEnd + CAMPAIGN_ROLLOVER_BUFFER_MS
-            // If campaign end is > 24h away (e.g. only Sub Reward end date seen), still check in 2h
-            val maxGap = 24 * 60 * 60 * 1000L
-            if (rolloverWake - now <= maxGap) {
-                rolloverWake to (reasonOverride ?: "캠페인 갱신 직후")
-            } else {
-                (now + PERIODIC_STANDBY_INTERVAL_MS) to (reasonOverride ?: "주기 확인 (1시간)")
-            }
-        } else {
-            (now + PERIODIC_STANDBY_INTERVAL_MS) to (reasonOverride ?: "주기 확인 (1시간)")
-        }
+        val triggerAtMs = computeNextHalfHourSlotMs(now)
+        val reason = reasonOverride ?: "매시 :01 / :31 자동 확인"
 
-        val safeTrigger = maxOf(triggerAtMs, now + MIN_DELAY_MS)
-        scheduleExactOrIdle(context, safeTrigger)
-        prefs.nextAutoWakeMs = safeTrigger
+        scheduleExactOrIdle(context, triggerAtMs)
+        prefs.nextAutoWakeMs = triggerAtMs
         prefs.nextAutoWakeReason = reason
-        return safeTrigger
+        return triggerAtMs
     }
 
     fun restoreSavedScheduleIfEnabled(context: Context) {
@@ -58,7 +79,7 @@ object AutoWakeScheduler {
         }
         val now = System.currentTimeMillis()
         val saved = prefs.nextAutoWakeMs
-        if (saved > now + 60_000L) {
+        if (saved > now + 20_000L) {
             scheduleExactOrIdle(context, saved)
         } else {
             scheduleSmartNextWake(context)
@@ -77,11 +98,11 @@ object AutoWakeScheduler {
         if (!prefs.autoWakeEnabled) return "꺼짐"
         val ts = prefs.nextAutoWakeMs
         if (ts <= System.currentTimeMillis()) {
-            return "켜짐 · 예약 대기 중"
+            val next = computeNextHalfHourSlotMs()
+            return "켜짐 · 다음 ${CampaignScheduleParser.formatShortDateTime(next)} (매시 :01/:31)"
         }
         val whenStr = CampaignScheduleParser.formatShortDateTime(ts)
-        val reason = prefs.nextAutoWakeReason.ifBlank { "자동 확인" }
-        return "다음 기상 $whenStr ($reason)"
+        return "다음 자동 기상 $whenStr (매시 :01/:31)"
     }
 
     private fun scheduleExactOrIdle(context: Context, triggerAtMs: Long) {
