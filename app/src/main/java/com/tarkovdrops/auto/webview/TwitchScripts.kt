@@ -15,7 +15,7 @@ object TwitchScripts {
             return 'arena';
           }
           if (h.includes('escape-from-tarkov') ||
-              /escape\s*from\s*tarkov|이스케이프\s*프롬\s*타르코프|\btarkov\b/.test(t)) {
+              /escape\s*from\s*tarkov|이스케이프\s*프롬\s*타르코프|battlestate\s*games|\btarkov\b|타르코프/.test(t)) {
             return 'eft';
           }
           return 'other';
@@ -529,6 +529,7 @@ object TwitchScripts {
           const out = {
             url: location.href,
             loggedOut: false,
+            pageLoaded: false,
             targetFound: false,
             eftInProgress: false,
             arenaInProgress: false,
@@ -555,6 +556,10 @@ object TwitchScripts {
                 /로그인해야 합니다|log in to view|you must be logged in/i.test(mainText)) {
               out.loggedOut = true;
               return JSON.stringify(out);
+            }
+            if (mainText.length >= 35 &&
+                /진행\s*중|in\s*progress|수령함|획득한\s*보상|claimed|드롭\s*및\s*보상|drops\s*&\s*rewards|보관함|인벤토리|inventory/i.test(mainText)) {
+              out.pageLoaded = true;
             }
 
             const normText = (s) => (s || '').replace(/\s+/g, ' ').trim();
@@ -679,10 +684,10 @@ object TwitchScripts {
                 out.campaignTitles.push(gameTag + ' ' + firstLine);
               }
               const dateLines = cText.split('\n').map(x => normText(x)).filter(line =>
-                /종료\s*날짜|ends|gmt[+-]|\d{1,2}\s*월\s*\d{1,2}\s*일.*(?:오전|오후)/i.test(line) && line.length <= 120
+                /종료\s*날짜|ends|gmt[+-]|\d{1,2}\s*월\s*\d{1,2}\s*일.*(?:\d{1,2}:\d{2})|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec).*(?:\d{1,2}:\d{2})/i.test(line) && line.length <= 140
               );
-              for (const dl of dateLines.slice(0, 3)) {
-                out.endTimeTexts.push(dl);
+              for (const dl of dateLines.slice(0, 4)) {
+                if (out.endTimeTexts.indexOf(dl) === -1) out.endTimeTexts.push(dl);
               }
 
               if (/연결|connect/i.test(cText) && /계정|account|게임\s*계정/i.test(cText)) {
@@ -941,8 +946,8 @@ object TwitchScripts {
             const collectDates = (rawTxt) => {
               const lines = (rawTxt || '').split('\n').map(s => s.replace(/\s+/g, ' ').trim());
               for (const line of lines) {
-                if (line.length > 140) continue;
-                if (/\d{1,2}\s*월\s*\d{1,2}\s*일.*(?:오전|오후)|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec).*(?:am|pm)/i.test(line)) {
+                if (line.length > 160) continue;
+                if (/\d{1,2}\s*월\s*\d{1,2}\s*일.*(?:\d{1,2}:\d{2})|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec).*(?:\d{1,2}:\d{2})/i.test(line)) {
                   if (out.endTimeTexts.indexOf(line) === -1 && out.endTimeTexts.length < 16) {
                     out.endTimeTexts.push(line);
                   }
@@ -962,6 +967,27 @@ object TwitchScripts {
               return g;
             };
 
+            const inspectContainerForAccordionAndDates = (el) => {
+              let cur = el;
+              for (let k = 0; k < 5 && cur && cur !== main; k++) {
+                const t = cur.innerText || '';
+                if (t.length > 10000) break;
+                collectDates(t);
+                if (expandMatching) {
+                  const collapsedBtn = (cur.getAttribute && cur.getAttribute('aria-expanded') === 'false')
+                    ? cur
+                    : (cur.querySelector ? cur.querySelector('button[aria-expanded="false"]') : null);
+                  if (collapsedBtn) {
+                    try {
+                      collapsedBtn.click();
+                      out.expandedJustNow = true;
+                    } catch (e) {}
+                  }
+                }
+                cur = cur.parentElement;
+              }
+            };
+
             for (const el of accordions) {
               const href = el.getAttribute ? (el.getAttribute('href') || '') : '';
               const rawTxt = el.innerText || '';
@@ -969,30 +995,20 @@ object TwitchScripts {
               if (!href && !txt) continue;
               const g = inspectText(href, txt);
               if (matchesMode(g, targetMode)) {
-                collectDates(rawTxt);
-                // Click collapsed accordion to reveal individual sub-campaign end dates (e.g. day 2 ends 23:59)
-                if (expandMatching && el.getAttribute && el.getAttribute('aria-expanded') === 'false') {
-                  try {
-                    el.click();
-                    out.expandedJustNow = true;
-                  } catch (e) {}
-                }
-                const panelRoot = el.closest ? (el.closest('div.accordion-header') || el.parentElement) : el.parentElement;
-                const container = panelRoot && panelRoot.parentElement ? panelRoot.parentElement : panelRoot;
-                if (container && (container.innerText || '').length < 10000) {
-                  collectDates(container.innerText || '');
-                }
+                inspectContainerForAccordionAndDates(el);
               }
             }
 
-            if (!out.eftActive && !out.arenaActive) {
+            if ((!out.eftActive && !out.arenaActive) || out.endTimeTexts.length === 0) {
               const candidates = Array.from(main.querySelectorAll('h3, h4, h5, p, a, button, span'));
               for (const el of candidates) {
                 const href = el.getAttribute ? (el.getAttribute('href') || '') : '';
                 const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
-                if (href.includes('escape-from-tarkov') || (txt.length >= 6 && txt.length <= 160)) {
+                if (href.includes('escape-from-tarkov') || (txt.length >= 4 && txt.length <= 160)) {
                   const g = inspectText(href, txt);
-                  if (matchesMode(g, targetMode)) collectDates(txt);
+                  if (matchesMode(g, targetMode)) {
+                    inspectContainerForAccordionAndDates(el);
+                  }
                 }
               }
             }

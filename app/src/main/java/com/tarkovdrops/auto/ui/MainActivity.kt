@@ -294,6 +294,7 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "먼저 자동 실행을 시작해 주세요.", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
+            binding.progressStatusBusy.visibility = View.VISIBLE
             sendServiceAction(DropsForegroundService.ACTION_CHECK_INVENTORY)
         }
 
@@ -302,6 +303,7 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "시청 중일 때만 전환할 수 있습니다.", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
+            binding.progressStatusBusy.visibility = View.VISIBLE
             sendServiceAction(DropsForegroundService.ACTION_SWITCH_CHANNEL)
         }
 
@@ -380,6 +382,7 @@ class MainActivity : AppCompatActivity() {
         val currentVer = currentAppVersion()
         if (manual) {
             binding.btnCheckUpdate.isEnabled = false
+            binding.progressUpdateCheck.visibility = View.VISIBLE
             binding.tvUpdateStatus.text = "확인 중..."
             binding.tvUpdateStatus.setTextColor(ContextCompat.getColor(this, R.color.accent_gold))
         }
@@ -387,6 +390,7 @@ class MainActivity : AppCompatActivity() {
         updateCheckJob = lifecycleScope.launch {
             val result = UpdateChecker.checkLatestRelease(currentVer)
             binding.btnCheckUpdate.isEnabled = true
+            binding.progressUpdateCheck.visibility = View.GONE
 
             when (result) {
                 is UpdateCheckResult.UpdateAvailable -> {
@@ -604,6 +608,7 @@ class MainActivity : AppCompatActivity() {
     private fun runBsgLinkCheck(manual: Boolean) {
         if (bsgCheckJob?.isActive == true) return
         binding.btnCheckBsgLink.isEnabled = false
+        binding.progressBsgLink.visibility = View.VISIBLE
         binding.tvBsgLinkStatus.text = "확인 중..."
         binding.tvBsgLinkStatus.setTextColor(ContextCompat.getColor(this, R.color.accent_gold))
         if (manual) {
@@ -618,7 +623,9 @@ class MainActivity : AppCompatActivity() {
                     BackgroundWebView(this@MainActivity).apply {
                         setStealthImageBlocking(true)
                         setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
-                        alpha = 0f
+                        isClickable = false
+                        isFocusable = false
+                        isFocusableInTouchMode = false
                         webViewClient = object : WebViewClient() {
                             override fun shouldInterceptRequest(
                                 view: WebView?,
@@ -626,7 +633,8 @@ class MainActivity : AppCompatActivity() {
                             ): WebResourceResponse? =
                                 ResourceBlocker.shouldBlock(request, allowPreviewImages = false)
                         }
-                        rootView.addView(this, FrameLayout.LayoutParams(1080, 1920))
+                        // Add at index 0 BEHIND the opaque main UI so touches/scrolling are never blocked
+                        rootView.addView(this, 0, FrameLayout.LayoutParams(1080, 1920))
                         loadUrl(TwitchConfig.TWITCH_CONNECTIONS_URL)
                     }
                 }
@@ -684,6 +692,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                     binding.btnCheckBsgLink.isEnabled = true
+                    binding.progressBsgLink.visibility = View.GONE
                     refreshBsgLinkUi()
                 }
             }
@@ -720,6 +729,7 @@ class MainActivity : AppCompatActivity() {
         if (scheduleCheckJob?.isActive == true) return
         binding.btnCheckSchedule.isEnabled = false
         binding.btnCheckSchedule.text = "확인 중"
+        binding.progressScheduleCheck.visibility = View.VISIBLE
         binding.tvAutoWakeSchedule.text = "트위치 드롭스 일정 조회 중..."
         DropsStateRepository.log("드롭스 일정 수동 확인 중")
 
@@ -735,7 +745,9 @@ class MainActivity : AppCompatActivity() {
                     BackgroundWebView(this@MainActivity).apply {
                         setStealthImageBlocking(true)
                         setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
-                        alpha = 0.01f
+                        isClickable = false
+                        isFocusable = false
+                        isFocusableInTouchMode = false
                         webViewClient = object : WebViewClient() {
                             override fun shouldInterceptRequest(
                                 view: WebView?,
@@ -743,15 +755,16 @@ class MainActivity : AppCompatActivity() {
                             ): WebResourceResponse? =
                                 ResourceBlocker.shouldBlock(request, allowPreviewImages = false)
                         }
-                        rootView.addView(this, FrameLayout.LayoutParams(1080, 1920))
+                        // Add at index 0 BEHIND the opaque main ScrollView so touches/scrolling NEVER freeze!
+                        rootView.addView(this, 0, FrameLayout.LayoutParams(1080, 1920))
                         loadUrl(TwitchConfig.TWITCH_INVENTORY_URL)
                     }
                 }
 
-                // 1) Fast path: check /drops/inventory first (~3s) for exact active campaign end dates
-                delay(3_000L)
+                // 1) Fast path: check /drops/inventory first for exact active campaign end dates
+                delay(3_200L)
                 val invJs = TwitchScripts.scanInventoryJs(targetMode)
-                repeat(3) { idx ->
+                repeat(4) { idx ->
                     val r = evalJson(tempWv, invJs)
                     if (r?.optBoolean("loggedOut", false) == true) {
                         loggedOut = true
@@ -763,7 +776,7 @@ class MainActivity : AppCompatActivity() {
                             if (s.isNotEmpty() && !foundDates.contains(s)) foundDates.add(s)
                         }
                     }
-                    if (foundDates.isNotEmpty() || idx >= 2) return@repeat
+                    if (foundDates.isNotEmpty() || idx >= 3) return@repeat
                     delay(1_200L)
                 }
 
@@ -772,10 +785,10 @@ class MainActivity : AppCompatActivity() {
                     withContext(Dispatchers.Main) {
                         tempWv.loadUrl(TwitchConfig.TWITCH_CAMPAIGNS_URL)
                     }
-                    delay(3_000L)
+                    delay(3_200L)
                     val campJs = TwitchScripts.checkTarkovCampaignJs(targetMode, expandMatching = true)
                     var expanded = false
-                    for (step in 0 until 5) {
+                    for (step in 0 until 7) {
                         val r = evalJson(tempWv, campJs)
                         if (r?.optBoolean("loggedOut", false) == true) {
                             loggedOut = true
@@ -783,7 +796,7 @@ class MainActivity : AppCompatActivity() {
                         }
                         if (r?.optBoolean("expandedJustNow", false) == true) {
                             expanded = true
-                            delay(1_200L)
+                            delay(1_300L)
                             val rExp = evalJson(
                                 tempWv,
                                 TwitchScripts.checkTarkovCampaignJs(targetMode, expandMatching = false)
@@ -803,7 +816,7 @@ class MainActivity : AppCompatActivity() {
                         }
                         if (foundDates.isNotEmpty() || expanded) break
                         withContext(Dispatchers.Main) {
-                            tempWv.evaluateJavascript(TwitchScripts.scrollTwitchContainersJs(2200), null)
+                            tempWv.evaluateJavascript(TwitchScripts.scrollTwitchContainersJs(2400), null)
                         }
                         delay(1_000L)
                     }
@@ -821,6 +834,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     binding.btnCheckSchedule.isEnabled = true
                     binding.btnCheckSchedule.text = "일정 확인"
+                    binding.progressScheduleCheck.visibility = View.GONE
                 }
             }
 
@@ -1026,6 +1040,12 @@ class MainActivity : AppCompatActivity() {
         } else {
             binding.tvReadySubBadge.visibility = View.GONE
         }
+
+        val isBusyStatus = status.mode == ServiceMode.CHECKING ||
+            status.playerState.contains("탐색 중") ||
+            status.playerState.contains("연결 중") ||
+            status.playerState.contains("확인 중")
+        binding.progressStatusBusy.visibility = if (isBusyStatus) View.VISIBLE else View.GONE
 
         binding.tvDropProgress.text = status.dropProgressText
         binding.tvPlayerState.text = status.playerState

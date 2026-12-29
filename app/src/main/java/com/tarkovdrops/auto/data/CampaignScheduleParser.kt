@@ -13,7 +13,7 @@ import java.util.TimeZone
 object CampaignScheduleParser {
 
     private val koreanDateRegex = Regex(
-        """(\d{1,2})\s*월\s*(\d{1,2})\s*일(?:\s*\([^)]*\))?\s*(오전|오후)\s*(\d{1,2})\s*:\s*(\d{2})"""
+        """(\d{1,2})\s*월\s*(\d{1,2})\s*일(?:\s*\([^)]*\))?\s*(?:(오전|오후)\s*)?(\d{1,2})\s*:\s*(\d{2})"""
     )
 
     private val englishDateRegex = Regex(
@@ -66,9 +66,13 @@ object CampaignScheduleParser {
             val month = last.groupValues[1].toIntOrNull() ?: return null
             val day = last.groupValues[2].toIntOrNull() ?: return null
             val ampm = last.groupValues[3]
-            val hour12 = last.groupValues[4].toIntOrNull() ?: return null
+            val hourRaw = last.groupValues[4].toIntOrNull() ?: return null
             val minute = last.groupValues[5].toIntOrNull() ?: return null
-            val hour24 = to24Hour(hour12, isPm = ampm == "오후")
+            val hour24 = when (ampm) {
+                "오전" -> to24Hour(hourRaw, isPm = false)
+                "오후" -> to24Hour(hourRaw, isPm = true)
+                else -> hourRaw
+            }
             return resolveYearAndMillis(month, day, hour24, minute, nowMs, tz)
         }
 

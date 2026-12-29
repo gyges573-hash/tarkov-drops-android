@@ -69,6 +69,17 @@ class CampaignScheduleParserTest {
     }
 
     @Test
+    fun parsesKorean24HourEndDate() {
+        val now = kstMillis(2026, 12, 29, 16, 30)
+        val parsed = CampaignScheduleParser.parseEndTimestampMs(
+            "종료 날짜: 12월 29일 (화) 23:59 GMT+9",
+            nowMs = now,
+            defaultTz = kst
+        )
+        assertEquals(kstMillis(2026, 12, 29, 23, 59), parsed)
+    }
+
+    @Test
     fun returnsNullForInvalidText() {
         val now = kstMillis(2026, 12, 29, 16, 30)
         assertNull(CampaignScheduleParser.parseEndTimestampMs("진행 중인 드롭스 없음", now, kst))

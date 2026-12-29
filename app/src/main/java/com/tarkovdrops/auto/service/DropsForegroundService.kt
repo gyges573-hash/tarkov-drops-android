@@ -1778,6 +1778,7 @@ class DropsForegroundService : LifecycleService() {
                     return@withScanViewport
                 }
 
+                val pageLoaded = result.optBoolean("pageLoaded", false)
                 val readyToClaim = result.optInt("readyToClaimCount", 0)
                 val inProgressCount = result.optInt("inProgressDropCount", 0)
                 val rawCompleted = result.optInt("completedDropCount", readyToClaim)
@@ -1788,13 +1789,13 @@ class DropsForegroundService : LifecycleService() {
                 val needsLink = result.optBoolean("needsAccountLink", false)
                 val maxPct = result.optInt("maxProgressPct", -1)
 
-                // Guard against transient empty/timed-out Twitch inventory loads:
-                // NEVER wipe valid progress (e.g. 9/10) down to fake 0/10 or reset alert dedup state.
-                val isTransientEmptyScan = !targetFound &&
+                // Guard against genuine transient blank/timed-out loads ONLY when pageLoaded == false
+                val isTransientBlankLoad = !pageLoaded &&
+                    !targetFound &&
                     rawTotal == 0 &&
                     readyToClaim == 0 &&
                     inProgressCount == 0
-                if (isTransientEmptyScan) {
+                if (isTransientBlankLoad) {
                     emptyInventoryChecks += 1
                     if (emptyInventoryChecks >= 3) {
                         shouldRecheckCampaignEnded = true
@@ -1882,12 +1883,21 @@ class DropsForegroundService : LifecycleService() {
                 }
 
                 val finalReadyCount = readyNames.size
-                val looksAllCompleted = targetFound &&
+                val alreadyAllClaimedToday = pageLoaded &&
+                    !targetFound &&
                     inProgressCount == 0 &&
-                    !eftInProgress &&
-                    !arenaInProgress &&
-                    (finalReadyCount > 0 || effectiveTotal > 0) &&
-                    (peakTotalDropCount == 0 || rawTotal >= peakTotalDropCount || claimedNames.size >= peakTotalDropCount)
+                    finalReadyCount == 0 &&
+                    claimedNames.isNotEmpty() &&
+                    isHealthyStreaming
+
+                val looksAllCompleted = (
+                    targetFound &&
+                        inProgressCount == 0 &&
+                        !eftInProgress &&
+                        !arenaInProgress &&
+                        (finalReadyCount > 0 || effectiveTotal > 0) &&
+                        (peakTotalDropCount == 0 || rawTotal >= peakTotalDropCount || claimedNames.size >= peakTotalDropCount)
+                    ) || alreadyAllClaimedToday
 
                 if (looksAllCompleted) {
                     allDoneConfirmStreak += 1
@@ -1898,7 +1908,13 @@ class DropsForegroundService : LifecycleService() {
                 val allCompletedNow = looksAllCompleted && allDoneConfirmStreak >= 2
                 if (looksAllCompleted && !allCompletedNow) {
                     currentInventoryIntervalMs = 60_000L
-                    DropsStateRepository.log("전체 달성 후보 감지 -> 1분 후 재확인 후 시청 중단 여부 결정")
+                    DropsStateRepository.log(
+                        if (alreadyAllClaimedToday) {
+                            "진행 중 드롭스 없음 (수령 완료 ${claimedNames.size}개 확인) -> 1분 후 재확인 후 시청 중단"
+                        } else {
+                            "전체 달성 후보 감지 -> 1분 후 재확인 후 시청 중단 여부 결정"
+                        }
+                    )
                 }
 
                 if (allCompletedNow) {
@@ -1955,6 +1971,8 @@ class DropsForegroundService : LifecycleService() {
                     } else if (finalReadyCount == 0 && effectiveTotal == 0) {
                         if (targetFound) {
                             append("[${targetGame.shortBadge}] 드롭스 진행률 집계 중")
+                        } else if (claimedNames.isNotEmpty()) {
+                            append("현재 받을 수 있는 진행 중 드롭스 없음 (수령 완료 ${claimedNames.size}개 확인)")
                         } else {
                             append("진행 중인 [${targetGame.shortBadge}] 드롭스 없음")
                         }
