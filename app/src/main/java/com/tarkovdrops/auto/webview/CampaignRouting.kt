@@ -9,8 +9,11 @@ internal fun GqlDropCampaign.isActiveAt(now: Long): Boolean =
     status == "ACTIVE" && (startAtMs == null || startAtMs <= now) &&
         (endAtMs == null || now < endAtMs)
 
-internal data class ParticipantRule(val gameKey: String, val logins: List<String>, val unrestricted: Boolean)
+internal data class ParticipantRule(val gameKey: String, val logins: List<String>, val unrestricted: Boolean,
+    val campaignId: String? = null, val scopeKey: String = "", val watchable: Boolean = false,
+    val active: Boolean = false)
 internal data class SeenCampaign(val campaign: GqlDropCampaign, val observedAtMs: Long, val accessAtMs: Long)
+internal data class SeenParticipantRule(val rule: ParticipantRule, val observedAtMs: Long)
 
 /** Route by campaign ID and explicitly displayed participating channel lists, never title wording. */
 internal object CampaignRouting {
@@ -59,13 +62,38 @@ internal object CampaignRouting {
         fresh.filter { matches(it.gameKey, target) }.forEach { c ->
             if (!c.isActiveAt(now)) { byId.remove(c.id); return@forEach }
             val old = byId[c.id]
-            val retainAccess = c.channelAccess == ChannelAccess.UNKNOWN && old != null && now - old.accessAtMs in 0..900_000L
-            val next = if (retainAccess && old != null) c.copy(channelAccess = old.campaign.channelAccess,
-                allowedChannelLogins = old.campaign.allowedChannelLogins) else c
+            val oldAccessFresh = old != null && now - old.accessAtMs in 0..900_000L
+            val retainAccess = oldAccessFresh && (c.channelAccess == ChannelAccess.UNKNOWN ||
+                (old!!.campaign.channelAccess == ChannelAccess.RESTRICTED &&
+                    (c.channelAccess == ChannelAccess.ALL || c.allowedChannelLogins.isEmpty())))
+            val next = if (old != null) {
+                val merged = TwitchGqlClient.mergeCampaign(old.campaign, c)
+                if (retainAccess) merged else merged.copy(channelAccess = c.channelAccess, allowedChannelLogins = c.allowedChannelLogins)
+            } else c
             byId[c.id] = SeenCampaign(next, now, if (retainAccess) old!!.accessAtMs else if (c.channelAccess != ChannelAccess.UNKNOWN) now else 0L)
         }
         return byId.values.toList()
     }
+
+    fun freshPageRules(seen: List<SeenParticipantRule>, now: Long): List<ParticipantRule> =
+        seen.filter { now - it.observedAtMs in 0..900_000L }.map { it.rule }
+
+    /** Per-scan row keys are not stable across WebViews. Only a real campaign ID can
+        replace or preserve another row through a partial scan. Do not union stale unbound names. */
+    fun retainPageRules(previous: List<SeenParticipantRule>, fresh: List<ParticipantRule>,
+                        complete: Boolean, now: Long): List<SeenParticipantRule> {
+        val observed = fresh.map { SeenParticipantRule(it.copy(scopeKey = "scan:$now:" + it.scopeKey), now) }
+        if (complete) return observed
+        val freshIds = fresh.mapNotNull { r -> r.campaignId?.let { r.gameKey to it } }.toSet()
+        val retained = previous.filter { entry ->
+            now - entry.observedAtMs in 0..900_000L &&
+                (entry.rule.campaignId?.let { (entry.rule.gameKey to it) !in freshIds } ?: fresh.isEmpty())
+        }
+        return retained + observed
+    }
+
+    fun settledCampaigns(campaigns: List<GqlDropCampaign>, completedIds: Set<String>): List<GqlDropCampaign> =
+        campaigns.map { if (it.id in completedIds) it.copy(watchProgress = WatchProgress.COMPLETE) else it }
 
     fun restricted(campaigns: List<GqlDropCampaign>, target: TargetGame, now: Long) =
         active(campaigns, target, now).filter {
@@ -90,82 +118,137 @@ internal object CampaignRouting {
             }.distinct()
             val open = obj.opt("unrestricted") == true && arr.length() == 0
             if (!open && logins.isEmpty()) return@mapNotNull null
-            ParticipantRule(game, logins, open)
+            val scope = obj.optString("scopeKey", "")
+            if (scope.isBlank() || obj.optBoolean("watchable", false) != true || obj.optBoolean("active", false) != true) return@mapNotNull null
+            ParticipantRule(game, logins, open, obj.optString("campaignId", "").takeIf { it.isNotBlank() }, scope, true, true)
         }
     }
 
     /** Don't report all-done on one visible card if known overlapping watch rewards are still missing. */
     fun blocksCompletion(campaigns: List<GqlDropCampaign>, target: TargetGame, now: Long,
-                         visibleTotal: Int, targetFound: Boolean): Boolean {
-        val active = active(campaigns, target, now)
+                         visibleTotal: Int, targetFound: Boolean, rules: List<ParticipantRule> = emptyList(),
+                         completedIds: Set<String> = emptySet()): Boolean {
+        val settled = settledCampaigns(campaigns, completedIds)
+        val active = active(settled, target, now).filterNot { it.id in completedIds }
         val restricted = active.filter { it.channelAccess == ChannelAccess.RESTRICTED }
+        // A distinct active named row absent from the catalog is unknown progress, not proof of completion.
+        for (game in listOf("eft", "arena")) {
+            if (validRows(settled, target, now, game, rules).any { row ->
+                    !row.unrestricted && row.campaignId !in completedIds && (if (row.campaignId != null) active.none { it.id == row.campaignId }
+                    else restricted.count { it.gameKey == game && row.logins.all { login -> login in it.allowedChannelLogins } } != 1)
+                }) return true
+        }
         if (restricted.any { it.watchProgress == WatchProgress.PENDING }) return true
         if (!targetFound || active.size < 2 || restricted.none { it.watchProgress != WatchProgress.COMPLETE }) return false
         val expected = active.mapNotNull { it.watchableDropCount }
         return expected.size == active.size && expected.sum() > visibleTotal
     }
 
-    /** Eligibility evidence, not earned progress. A named route and an open campaign are distinct. */
-    data class PlaybackScope(val namedLogins: Set<String>, val namedPending: Boolean, val independentGeneral: Boolean) {
+    /** Only exact scoped named instruction links may be selected for an additional campaign.
+        Unbound rows retain their scope; they never become an invented campaign ID. */
+    private fun conflictsFinished(rule: ParticipantRule, campaigns: List<GqlDropCampaign>, now: Long): Boolean {
+        val restricted = campaigns.filter { it.gameKey == rule.gameKey && it.channelAccess == ChannelAccess.RESTRICTED }
+        // A genuinely different explicit campaign ID must not inherit an older campaign's completion.
+        val relevant = restricted.filter { c -> if (rule.campaignId != null) c.id == rule.campaignId
+            else rule.logins.isNotEmpty() && rule.logins.all { it in c.allowedChannelLogins } }
+        return relevant.isNotEmpty() && relevant.none { it.isActiveAt(now) && it.hasWatchableDrops && it.watchProgress != WatchProgress.COMPLETE }
+    }
+
+    private fun validRows(campaigns: List<GqlDropCampaign>, target: TargetGame, now: Long,
+                          gameKey: String, rules: List<ParticipantRule>): List<ParticipantRule> {
+        if (!matches(gameKey, target)) return emptyList()
+        val sameGame = campaigns.filter { it.gameKey == gameKey }
+        val clean = rules.filter { it.gameKey == gameKey && it.scopeKey.isNotBlank() && it.watchable && it.active }
+            .groupBy { it.scopeKey }.values.mapNotNull { group -> group.distinct().singleOrNull() }
+        val nonconflicting = clean.filter { rule ->
+            rule.campaignId == null || clean.filter { it.campaignId == rule.campaignId }
+                .map { it.unrestricted to it.logins.toSet() }.distinct().size == 1
+        }
+        return nonconflicting.filter { rule ->
+            val id = rule.campaignId
+            if (id != null) {
+                val known = sameGame.singleOrNull { it.id == id }
+                if (known == null) !rule.unrestricted && !conflictsFinished(rule, sameGame, now)
+                else known.isActiveAt(now) && known.hasWatchableDrops && known.watchProgress != WatchProgress.COMPLETE &&
+                    (!rule.unrestricted || known.channelAccess == ChannelAccess.ALL)
+            } else {
+                // No inferred ID, no union with an unrelated campaign. Ambiguous rows that overlap a
+                // known completed/paid restriction cannot reintroduce it as a pending named route.
+                !rule.unrestricted && rule.logins.isNotEmpty() && !conflictsFinished(rule, sameGame, now)
+            }
+        }
+    }
+
+    data class PlaybackScope(val namedLogins: Set<String>, val namedPending: Boolean, val independentGeneral: Boolean,
+                             val confirmedNamedLogins: Set<String> = emptySet()) {
         fun named(login: String): Boolean = login.lowercase(Locale.ROOT) in namedLogins
-        fun allowsGeneralFallback(anyNamedPending: Boolean): Boolean = !anyNamedPending || independentGeneral
+        fun confirmedNamed(login: String): Boolean = login.lowercase(Locale.ROOT) in confirmedNamedLogins
+        fun allowsGeneralFallback(anyNamedPending: Boolean): Boolean = !namedPending && !anyNamedPending && independentGeneral
         fun allowsChannel(login: String, anyNamedPending: Boolean): Boolean =
             named(login) || allowsGeneralFallback(anyNamedPending)
     }
 
     fun playbackScope(campaigns: List<GqlDropCampaign>, target: TargetGame, now: Long,
-                      gameKey: String, rules: List<ParticipantRule>): PlaybackScope {
+                      gameKey: String, rules: List<ParticipantRule>, pageComplete: Boolean = false): PlaybackScope {
         if (!matches(gameKey, target)) return PlaybackScope(emptySet(), false, false)
         val pending = active(campaigns, target, now).filter { it.gameKey == gameKey && it.watchProgress != WatchProgress.COMPLETE }
-        val named = preferredChannels(campaigns, target, now, gameKey, rules = rules).toSet()
-        val explicitNamed = named.isNotEmpty() || pending.any { it.channelAccess == ChannelAccess.RESTRICTED }
-        val openKnown = pending.any { it.channelAccess == ChannelAccess.ALL }
-        val completedOpen = active(campaigns, target, now).any {
-            it.gameKey == gameKey && it.channelAccess == ChannelAccess.ALL && it.watchProgress == WatchProgress.COMPLETE
-        }
-        // A page's explicit unrestricted instruction is independent evidence unless already explained
-        // by a completed open campaign. Unknown access is never promoted to unrestricted.
-        val openPage = !completedOpen && rules.any { it.gameKey == gameKey && it.unrestricted }
-        return PlaybackScope(named, explicitNamed, openKnown || openPage)
+        val rows = validRows(campaigns, target, now, gameKey, rules)
+        val named = rows.filter { !it.unrestricted }.flatMap { it.logins }.toSet()
+        val confirmed = rows.filter { !it.unrestricted && it.campaignId != null }.flatMap { rule ->
+            val known = pending.singleOrNull { it.id == rule.campaignId }
+            if (known?.channelAccess == ChannelAccess.RESTRICTED) rule.logins.filter { it in known.allowedChannelLogins } else emptyList()
+        }.toSet()
+        val ambiguousNamed = rules.any { rule -> rule.gameKey == gameKey && rule.scopeKey.isNotBlank() && rule.watchable && rule.active &&
+            !rule.unrestricted && rule.logins.isNotEmpty() &&
+            (campaigns.singleOrNull { it.id == rule.campaignId }?.let {
+                it.isActiveAt(now) && it.hasWatchableDrops && it.watchProgress != WatchProgress.COMPLETE
+            } ?: !conflictsFinished(rule, campaigns, now)) }
+        val explicitNamed = named.isNotEmpty() || ambiguousNamed || pending.any { it.channelAccess == ChannelAccess.RESTRICTED }
+        // General-only must have independent open campaign + explicit category instruction + complete current page.
+        // A linked unknown or a partial/empty scanner response never proves no named campaign exists.
+        val openRows = rules.filter { it.gameKey == gameKey && it.scopeKey.isNotBlank() && it.watchable && it.active && it.unrestricted &&
+            rules.filter { other -> other.scopeKey == it.scopeKey }.distinct().size == 1 &&
+            (it.campaignId == null || campaigns.none { c -> c.id == it.campaignId } ||
+                pending.any { c -> c.id == it.campaignId && c.channelAccess != ChannelAccess.RESTRICTED }) }
+        val unknown = pending.filter { it.channelAccess == ChannelAccess.UNKNOWN }
+        // Enabled empty ACL remains UNKNOWN; an independent, complete page can prove general
+        // access when the exact ID matches, or there is one unambiguous general-only row.
+        val unresolved = unknown.any { c ->
+            openRows.none { it.campaignId == c.id } &&
+                !(unknown.size == 1 && pending.size == 1 && openRows.size == 1 && openRows[0].campaignId == null && !explicitNamed)
+        } || pending.any { it.channelAccess == ChannelAccess.RESTRICTED && it.allowedChannelLogins.isEmpty() }
+        return PlaybackScope(named, explicitNamed, pageComplete && openRows.isNotEmpty() && !unresolved, confirmed)
     }
+
+    fun chooseGameForCandidate(login: String, detected: String, orderedScopes: List<Pair<String, PlaybackScope>>): String? {
+        if (detected == "eft" || detected == "arena")
+            return orderedScopes.firstOrNull { (game, scope) -> game == detected && scope.allowsChannel(login, scope.namedPending) }?.first
+        return orderedScopes.firstOrNull { (_, scope) -> scope.named(login) }?.first
+            ?: orderedScopes.firstOrNull { (_, scope) -> scope.allowsGeneralFallback(scope.namedPending) }?.first
+    }
+
+    fun shouldSwitchAfterRefresh(current: String, previousEligible: List<String>, candidates: List<String>,
+                                 retainCurrentNamedEvidence: Boolean = false): Boolean =
+        !retainCurrentNamedEvidence && candidates.isNotEmpty() && current != candidates.first() &&
+            (current !in candidates || previousEligible.firstOrNull() != candidates.first())
+
+    fun settledScanStep(containers: Int, bottom: Boolean, observed: Boolean, expanded: Boolean, rowCount: Int): Boolean =
+        observed && !expanded && ((containers > 0 && bottom) || (containers == 0 && rowCount > 0))
 
     fun preferredChannels(
         campaigns: List<GqlDropCampaign>, target: TargetGame, now: Long,
         gameKey: String, userPreference: List<String> = emptyList(), rules: List<ParticipantRule> = emptyList()
     ): List<String> {
-        if (!matches(gameKey, target)) return emptyList()
-        val pending = restricted(campaigns, target, now).filter { it.gameKey == gameKey }
-        val allPending = active(campaigns, target, now).filter { it.gameKey == gameKey && it.watchProgress != WatchProgress.COMPLETE }
-        // Explicit page rows may describe campaigns missing from a partial direct list.
-        // Do not discard them just because one unrestricted campaign is known.
-        // Exact completed or non-watchable participant lists must not reintroduce a finished route.
-        val known = campaigns.filter { it.gameKey == gameKey && it.isActiveAt(now) }
-        val page = rules.filter { rule ->
-            rule.gameKey == gameKey && !known.any { c ->
-                c.channelAccess == ChannelAccess.RESTRICTED && rule.logins.isNotEmpty() &&
-                    c.allowedChannelLogins.toSet() == rule.logins.toSet() &&
-                    (!c.hasWatchableDrops || c.watchProgress == WatchProgress.COMPLETE)
-            }
-        }
+        val rows = validRows(campaigns, target, now, gameKey, rules).filter { !it.unrestricted }
+        val names = rows.flatMap { it.logins }.distinct()
         val preference = userPreference.map { it.lowercase(Locale.ROOT) }
-        val channels = (pending.flatMap { it.allowedChannelLogins } + page.flatMap { it.logins }).distinct()
-        fun covered(login: String, campaign: GqlDropCampaign) = when (campaign.channelAccess) {
-            ChannelAccess.RESTRICTED -> login in campaign.allowedChannelLogins
-            ChannelAccess.ALL -> true
-            ChannelAccess.UNKNOWN -> false
+        // Coverage is scored by independent scoped named rows; same-ID duplicated rows count once.
+        val uniqueRows = rows.groupBy { it.campaignId ?: it.scopeKey }.values.mapNotNull { xs ->
+            xs.map { it.logins.toSet() }.distinct().singleOrNull()
         }
-        // An unmatched page row contributes evidence that isn't in the GQL list.
-        // Matching rows are not counted twice; page rules never affect completion state.
-        val unmatchedPage = page.filter { rule -> allPending.none { c ->
-            if (rule.unrestricted) c.channelAccess == ChannelAccess.ALL
-            else c.channelAccess == ChannelAccess.RESTRICTED &&
-                c.allowedChannelLogins.toSet() == rule.logins.toSet()
-        } }
-        return channels.sortedWith(compareByDescending<String> { login ->
-            allPending.count { covered(login, it) } +
-                unmatchedPage.count { it.unrestricted || login in it.logins }
-        }.thenByDescending { login -> pending.count { login in it.allowedChannelLogins } }
-            .thenBy { login -> pending.filter { login in it.allowedChannelLogins }.minOfOrNull { it.endAtMs ?: Long.MAX_VALUE } ?: Long.MAX_VALUE }
+        return names.sortedWith(compareByDescending<String> { login -> uniqueRows.count { login in it } }
+            .thenBy { login -> rows.filter { login in it.logins }.mapNotNull { row ->
+                campaigns.firstOrNull { it.id == row.campaignId }?.endAtMs }.minOrNull() ?: Long.MAX_VALUE }
             .thenBy { login -> preference.indexOf(login).let { if (it < 0) Int.MAX_VALUE else it } }
             .thenBy { it })
     }

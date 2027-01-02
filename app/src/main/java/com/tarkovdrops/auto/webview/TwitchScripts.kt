@@ -618,6 +618,7 @@ object TwitchScripts {
             claimedDrops: [],
             inProgressDrops: [],
             campaignTitles: [],
+            fullyClaimedCampaignIds: [],
             endTimeTexts: [],
             progressSummaries: []
           };
@@ -924,6 +925,16 @@ object TwitchScripts {
                 }
               }
 
+              // Never infer completion from reward count or title. Use a scoped explicit ID
+              // and official all-claimed wording only, in addition to no pending/claimable reward.
+              const exactId = container.getAttribute('data-campaign-id');
+              const nestedIds = Array.from(container.querySelectorAll('[data-campaign-id]')).map(el => el.getAttribute('data-campaign-id'));
+              const allClaimed = /모든\s*(?:드롭스?|보상)\s*(?:수령|획득)\s*완료|all\s+(?:drops|rewards)\s+claimed/i.test(cText);
+              if (exactId && /^[a-zA-Z0-9_-]{1,128}$/.test(exactId) &&
+                  nestedIds.every(id => id === exactId) && allClaimed &&
+                  !hasIncomplete && containerInProgress === 0 && claimBtnsInContainer.length === 0) {
+                if (out.fullyClaimedCampaignIds.indexOf(exactId) === -1) out.fullyClaimedCampaignIds.push(exactId);
+              }
               out.inProgressDropCount += containerInProgress;
               out.claimedInCampaignCount += containerClaimed;
 
@@ -1120,7 +1131,7 @@ object TwitchScripts {
               const oy = window.getComputedStyle ? window.getComputedStyle(el).overflowY : '';
               if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') scroll(el);
             }
-            return JSON.stringify({ bottom: !more, containers: count });
+            return JSON.stringify({ bottom: count > 0 && !more, containers: count });
           } catch (e) { return JSON.stringify({ bottom: false, containers: count }); }
         })();
     """.trimIndent()
@@ -1149,6 +1160,7 @@ object TwitchScripts {
             gqlReady: Boolean(window.__tarkovGqlResponseSeen),
             gqlCampaigns: [],
             participantRules: [],
+            participantScopeUnresolved: false,
             endTimeTexts: [],
             totalCampaigns: Number(window.__tarkovGqlTotalCount || 0)
           };
@@ -1279,6 +1291,16 @@ object TwitchScripts {
               && !Array.from(el.children || []).some(ch => (ch.innerText || '').trim() === (el.innerText || '').trim())
             );
             const usedInstructionRows = new Set();
+            const accordionCount = el => el.querySelectorAll('button[aria-expanded]').length;
+            // A region is often only the body of an ARIA accordion. Its adjacent
+            // header is part of the same card; a wrapper holding two headers is not.
+            const collapsedOnly = el => accordionCount(el) === 1 &&
+              Array.from(el.querySelectorAll('button[aria-expanded]'))[0].getAttribute('aria-expanded') !== 'true';
+            const cardBoundary = el => (el.tagName === 'SECTION' && el.getAttribute('role') !== 'region') ||
+              (accordionCount(el) === 1 && !collapsedOnly(el)) ||
+              Boolean(el.getAttribute('data-campaign-id'));
+            const categorySet = el => new Set(Array.from(el.querySelectorAll('a[href*="/directory/category/"]')).map(a => classifyGame(a.getAttribute('href') || '', '')));
+
             const routeLink = (a) => {
               try {
                 const u = new URL(a.getAttribute('href') || '', location.href);
@@ -1286,60 +1308,124 @@ object TwitchScripts {
                 const parts = u.pathname.split('/').filter(Boolean);
                 if (parts.length === 3 && parts[0] === 'directory' && parts[1] === 'category') {
                   const game = classifyGame(u.pathname, '');
-                  return matchesMode(game, targetMode) ? { game } : null;
+                  return { game };
                 }
                 if (parts.length !== 1 || !/^[a-z0-9_]{2,30}$/i.test(parts[0])) return null;
-                if (['directory','drops','settings','inventory','login','signup','search','videos','subscriptions','wallet','turbo','prime'].includes(parts[0].toLowerCase())) return null;
-                return { login: parts[0].toLowerCase() };
+                const login = parts[0].toLowerCase();
+                if (['directory','drops','settings','inventory','login','signup','search','videos','subscriptions','wallet','turbo','prime'].includes(login)) return null;
+                // A hidden link, generic "and others", category label, or unlabeled link is not an explicitly shown streamer.
+                const label = (a.innerText || '').trim().replace(/^@/, '').replace(/\s+(?:외\s*(?:대상|[0-9]+명)|and\s+others)$/i, '').trim().toLowerCase();
+                const generic = !label || /^(?:외\s*(?:대상|\d+명)|and\s+others|other\s+(?:channels?|streams?)|참여\s*중인.*|participating\s+.*)$/i.test(label);
+                // A distinct display name written in another alphabet is valid only on a visible
+                // Twitch channel anchor; generic/hidden links and unexplained ASCII mismatches cannot authorize a route.
+                const localized = label.length <= 30 && !/\s/.test(label) && /[^\x00-\x7f]/.test(label) &&
+                  !/외\s*(?:대상|\d+명)|and\s+others|참여\s*중인|participating|타르코프|tarkov|^(?:여기|클릭|방송|채널|더보기|기타|자세히|보기|생방송)$/i.test(label);
+                if (generic || (label !== login && !localized)) return { unverifiedLogin: true };
+                return { login };
               } catch (_) { return null; }
             };
+            const headingIds = window.__tarkovParticipantHeadingIds || (window.__tarkovParticipantHeadingIds = new WeakMap());
+            const seenHeadings = new Set();
+            const unresolvedScopes = window.__tarkovUnresolvedParticipantScopes || (window.__tarkovUnresolvedParticipantScopes = new Set());
+            const headingKey = h => {
+              if (!headingIds.has(h)) {
+                window.__tarkovParticipantHeadingCounter = (window.__tarkovParticipantHeadingCounter || 0) + 1;
+                headingIds.set(h, 'row:' + window.__tarkovParticipantHeadingCounter);
+              }
+              return headingIds.get(h);
+            };
             for (const heading of participantHeadings) {
+              const scopeKey = headingKey(heading);
+              seenHeadings.add(scopeKey);
+              unresolvedScopes.delete(scopeKey);
               let scope = heading.parentElement;
-              for (let d = 0; d < 5 && scope && scope !== main; d++, scope = scope.parentElement) {
-                if (participantHeadings.filter(h => scope.contains(h)).length !== 1) break;
+              for (let d = 0; d < 8 && scope && scope !== main; d++, scope = scope.parentElement) {
+                if (participantHeadings.filter(h => scope.contains(h)).length !== 1 || accordionCount(scope) > 1 || collapsedOnly(scope)) break;
+                const instruction = (scope.innerText || '').trim();
+                if (instruction.length > 12000) break;
+                // A watch instruction is required; paid/sub-only or ended cards cannot produce a route.
+                const watchable = /(?:[0-9]+\s*(?:시간|분|hours?|minutes?|hrs?|mins?))[\s\S]{0,100}(?:시청|watch)|(?:시청|watch)[\s\S]{0,100}[0-9]+\s*(?:시간|분|hours?|minutes?|hrs?|mins?)/i.test(instruction);
+                const notActive = /(?:만료됨|종료됨|예정된 캠페인|모든 보상 수령 완료|expired|campaign ended|upcoming campaign|all rewards claimed)/i.test(instruction);
+                const scopeGames = categorySet(scope);
+                if (notActive || scopeGames.has('other') || scopeGames.size > 1) break;
+                // A real watch instruction is required. A separate paid reward in the same card
+                // must not suppress the watch-based rewards.
+                if (!watchable) { if (cardBoundary(scope)) break; continue; }
                 const rows = Array.from(scope.querySelectorAll('li,p,div')).filter(el => {
                   const t = (el.innerText || '').trim();
-                  return t.length < 500 && /참여\s*중인|participating\s+(?:live\s+)?(?:channels?|streams?)/i.test(t) && (el.querySelectorAll('a[href]').length > 0);
-                }).sort((a,b) => (a.innerText || '').length - (b.innerText || '').length);
-                const row = rows[0];
-                if (!row || usedInstructionRows.has(row)) continue;
-                const links = Array.from(row.querySelectorAll('a[href]')).map(routeLink).filter(Boolean);
+                  return t.length < 700 && /참여\s*중인|participating\s+(?:live\s+)?(?:channels?|streams?)/i.test(t) && el.querySelectorAll('a[href]').length > 0;
+                });
+                // Prefer a complete semantic instruction row rather than a nested one-link fragment.
+                const semantic = rows.filter(el => ['LI','P'].includes(el.tagName));
+                const candidates = semantic.length ? semantic : rows;
+                const row = candidates.sort((a,b) => b.querySelectorAll('a[href]').length-a.querySelectorAll('a[href]').length || (a.innerText||'').length-(b.innerText||'').length)[0];
+                if (!row || usedInstructionRows.has(row)) { if (cardBoundary(scope)) break; continue; }
+                const exactRows = semantic.length ? semantic.filter(el => !semantic.some(other => el !== other && other.contains(el))) : [row];
+                const rowText = exactRows.map(el => el.innerText || '').join(' ');
+                const links = Array.from(new Set(exactRows.reduce((all,el) => all.concat(Array.from(el.querySelectorAll('a[href]'))), []))).map(routeLink).filter(Boolean);
                 const logins = Array.from(new Set(links.map(l => l.login).filter(Boolean)));
-                let games = new Set(links.map(l => l.game).filter(Boolean));
+                const rowGames = new Set(links.map(l => l.game).filter(Boolean));
+                let games = new Set(rowGames);
                 let ancestor = scope;
-                for (let j = 0; j < 7 && games.size === 0 && ancestor && ancestor !== main; j++, ancestor = ancestor.parentElement) {
-                  const catLinks = Array.from(ancestor.querySelectorAll('a[href*="/directory/category/"]'));
-                  const categoryPaths = catLinks.map(a => a.getAttribute('href') || '');
-                  const categoryGames = new Set(categoryPaths.map(h => classifyGame(h, '')).filter(g => g && g !== 'other'));
-                  if (categoryGames.size === 1 && categoryPaths.length === catLinks.filter(a => matchesMode(classifyGame(a.getAttribute('href') || '', ''), targetMode)).length) games = categoryGames;
-                  if (categoryGames.size > 1) break;
+                let campaignId = '';
+                let outside = games.has('other') || games.size > 1;
+                for (let j = 0; j < 7 && ancestor && ancestor !== main; j++, ancestor = ancestor.parentElement) {
+                  if (participantHeadings.filter(h => ancestor.contains(h)).length !== 1 || accordionCount(ancestor) > 1 || collapsedOnly(ancestor)) { outside = true; break; }
+                  const categoryGames = categorySet(ancestor);
+                  if (categoryGames.has('other') || categoryGames.size > 1 ||
+                      (games.size && categoryGames.size && Array.from(games)[0] !== Array.from(categoryGames)[0])) { outside = true; break; }
+                  const explicitId = ancestor.getAttribute && ancestor.getAttribute('data-campaign-id');
+                  if (explicitId && /^[a-zA-Z0-9_-]{1,128}$/.test(explicitId)) campaignId = explicitId;
+                  const cardIds = Array.from(ancestor.querySelectorAll('a[href*="/drops/campaigns/"]')).map(a => {
+                    try { return new URL(a.getAttribute('href'), location.href).pathname.match(/^\/drops\/campaigns\/([a-zA-Z0-9_-]{1,128})\/?$/)?.[1] || ''; } catch (_) { return ''; }
+                  }).filter(Boolean);
+                  if (new Set(cardIds).size > 1) { outside = true; break; }
+                  if (!campaignId && new Set(cardIds).size === 1) campaignId = cardIds[0];
                   if (games.size === 0) {
-                    const hs = Array.from(ancestor.querySelectorAll('h1,h2,h3,h4,h5,[role="heading"]'));
+                    if (categoryGames.size === 1) games = categoryGames;
+                    const hs = Array.from(ancestor.querySelectorAll('h1,h2,h3,h4,h5,[role="heading"],button[aria-expanded]'));
                     const exact = hs.map(h => (h.innerText || '').trim()).filter(t => /^(Escape from Tarkov(?:: Arena)?|이스케이프 프롬 타르코프(?::? 아레나)?)$/i.test(t));
                     const exactGames = new Set(exact.map(t => classifyGame('', t)));
-                    if (exactGames.size === 1) games = exactGames;
+                    if (exactGames.size > 1) { outside = true; break; }
+                    if (games.size === 0 && exactGames.size === 1) games = exactGames;
                   }
+                  // Never inherit a sibling card's game from the enclosing campaign list.
+                  if (cardBoundary(ancestor) || (games.size === 1 && campaignId)) break;
                 }
-                if (games.size === 1) {
-                  const gameKey = Array.from(games)[0];
-                  if (matchesMode(gameKey, targetMode) && (logins.length || links.some(l => l.game === gameKey))) {
-                    out.participantRules.push({ gameKey, logins, unrestricted: logins.length === 0 && links.some(l => l.game === gameKey) });
-                    usedInstructionRows.add(row);
-                  }
+                if (outside || games.size !== 1 || games.has('other')) {
+                  // A named instruction with no provable game/card boundary cannot silently
+                  // authorize a general-only conclusion. A proven non-target card is excluded.
+                  if (!games.has('other') && (logins.length || links.some(l => l.unverifiedLogin))) unresolvedScopes.add(scopeKey);
+                  if (outside || cardBoundary(scope)) break;
+                  continue;
                 }
+                const gameKey = Array.from(games)[0];
+                // Any explicit named anchor makes this a named-only row; category/others never broaden it.
+                const unrestricted = logins.length === 0 && !links.some(l => l.unverifiedLogin) && links.some(l => l.game === gameKey) && !/외\s*(?:대상|\d+명)|and\s+others/i.test(rowText);
+                if (!matchesMode(gameKey,targetMode)) break;
+                if (!logins.length && !unrestricted) {
+                  // A visible target instruction that cannot be safely classified is not proof
+                  // that a general campaign is the only campaign. Keep scanning or wait.
+                  unresolvedScopes.add(scopeKey);
+                  break;
+                }
+                out.participantRules.push({ gameKey, logins, unrestricted, campaignId, scopeKey, watchable: true, active: true });
+                exactRows.forEach(el => usedInstructionRows.add(el));
+                unresolvedScopes.delete(scopeKey);
                 break;
               }
             }
-
             const priorRules = Array.isArray(window.__tarkovParticipantRules) ? window.__tarkovParticipantRules : [];
             const ruleMap = new Map();
-            for (const r of priorRules.concat(out.participantRules)) {
-              if (!r || !matchesMode(r.gameKey, targetMode)) continue;
-              const key = r.gameKey + ':' + Boolean(r.unrestricted) + ':' + (r.logins || []).slice().sort().join(',');
+            // Re-observed headings replace or invalidate their old row, never union stale names.
+            for (const r of priorRules.filter(r => !seenHeadings.has(r.scopeKey)).concat(out.participantRules)) {
+              if (!r || !r.scopeKey || !matchesMode(r.gameKey, targetMode)) continue;
+              const key = r.scopeKey + ':' + Boolean(r.unrestricted) + ':' + (r.logins || []).slice().sort().join(',');
               ruleMap.set(key, r);
             }
             out.participantRules = Array.from(ruleMap.values());
             window.__tarkovParticipantRules = out.participantRules;
+            out.participantScopeUnresolved = unresolvedScopes.size > 0;
 
             if (targetMode === 'eft') {
               out.active = out.eftActive;

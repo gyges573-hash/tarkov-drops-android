@@ -26,6 +26,7 @@ internal class ChannelPlaybackVerifier {
     private var lastMedia: String? = null
     private var lastTime = Double.NaN
 
+    @Synchronized
     fun begin(login: String?): Ticket {
         attempt++
         expected = normalizeLogin(login)
@@ -33,12 +34,14 @@ internal class ChannelPlaybackVerifier {
         return ticket()
     }
 
+    @Synchronized
     fun pageStarted() {
         page++
         committed = false
         resetMedia()
     }
 
+    @Synchronized
     fun pageCommitted(url: String?, currentUrl: String?) {
         val current = channelLogin(currentUrl)
         if (expected == null || current != expected) {
@@ -50,8 +53,10 @@ internal class ChannelPlaybackVerifier {
         // An obsolete finish callback for a different URL cannot erase the current committed page.
     }
 
+    @Synchronized
     fun ticket() = Ticket(attempt, page, expected)
 
+    @Synchronized
     fun inspect(probeTicket: Ticket, nativeUrl: String?, sample: Sample): Observation {
         if (probeTicket != ticket() || expected == null) return Observation(State.STALE, false, false, null)
         val native = channelLogin(nativeUrl)
@@ -89,6 +94,11 @@ internal class ChannelPlaybackVerifier {
     private fun resetMedia() { lastMedia = null; lastTime = Double.NaN }
 
     companion object {
+        fun disqualifiesStatus(offline: Boolean, targetGame: Boolean, ad: Boolean, reliable: Boolean, playerError: String): Boolean =
+            offline || (!ad && !targetGame) || (reliable && playerError.isNotBlank())
+
+        fun unconfirmedExpired(since: Long, now: Long): Boolean = since > 0L && now - since >= 180_000L
+
         private val loginPattern = Regex("^[a-z0-9_]{2,30}$")
         private val reserved = setOf("directory", "downloads", "drops", "inventory", "login", "logout", "settings",
             "signup", "search", "videos", "following", "prime", "bits", "subscriptions", "wallet", "turbo", "dashboard")

@@ -113,7 +113,7 @@ class ChannelPlaybackVerifierTest {
     @Test fun namedOnlyCannotFallbackToUnlistedChannel() {
         val names = listOf("futurehost", "otherhost")
         val scope = CampaignRouting.playbackScope(emptyList(), TargetGame.EFT_ONLY, now, "eft",
-            listOf(ParticipantRule("eft", names, false)))
+            listOf(ParticipantRule("eft", names, false, scopeKey="named",watchable=true,active=true)))
         assertTrue(scope.namedPending)
         assertTrue(scope.named("FutureHost"))
         assertFalse(scope.named("randomstream"))
@@ -124,9 +124,9 @@ class ChannelPlaybackVerifierTest {
     @Test fun independentGeneralAllowsGeneralButNeverNamedEligibility() {
         val named = campaign("extra", ChannelAccess.RESTRICTED, listOf("futurehost", "otherhost"))
         val general = campaign("daily", ChannelAccess.ALL)
-        val scope = CampaignRouting.playbackScope(listOf(named, general), TargetGame.EFT_ONLY, now, "eft", emptyList())
+        val scope = CampaignRouting.playbackScope(listOf(named, general), TargetGame.EFT_ONLY, now, "eft", listOf(ParticipantRule("eft", listOf("futurehost","otherhost"),false,"extra","named",true,true), ParticipantRule("eft", emptyList(),true,"daily","open",true,true)),true)
         assertTrue(scope.namedPending && scope.independentGeneral)
-        assertTrue(scope.allowsChannel("randomstream", true))
+        assertFalse(scope.allowsChannel("randomstream", true))
         assertFalse(scope.named("randomstream"))
         assertTrue(scope.named("otherhost"))
     }
@@ -147,7 +147,29 @@ class ChannelPlaybackVerifierTest {
         assertFalse(scope.namedPending)
         assertFalse(scope.named("oldhost"))
         assertFalse(scope.independentGeneral)
-        assertTrue(scope.allowsGeneralFallback(false))
+        assertFalse(scope.allowsGeneralFallback(false))
         assertFalse(scope.allowsGeneralFallback(true))
+    }
+
+    @Test fun explicitBadStatusIsNeverAdoptedAndSilentAmbiguityIsBounded() {
+        assertTrue(ChannelPlaybackVerifier.disqualifiesStatus(true,true,false,false,""))
+        assertTrue(ChannelPlaybackVerifier.disqualifiesStatus(false,false,false,false,""))
+        assertFalse(ChannelPlaybackVerifier.disqualifiesStatus(false,false,true,false,""))
+        assertTrue(ChannelPlaybackVerifier.disqualifiesStatus(false,true,false,true,"#2000"))
+        assertFalse(ChannelPlaybackVerifier.disqualifiesStatus(false,true,false,false,""))
+        assertFalse(ChannelPlaybackVerifier.unconfirmedExpired(1000L,180999L))
+        assertTrue(ChannelPlaybackVerifier.unconfirmedExpired(1000L,181000L))
+        assertFalse(ChannelPlaybackVerifier.unconfirmedExpired(0L,500000L))
+    }
+
+    @Test fun beginCountersAreAtomicUnderConcurrentCallers() {
+        val verifier=ChannelPlaybackVerifier()
+        val pool=java.util.concurrent.Executors.newFixedThreadPool(4)
+        try {
+            val results=pool.invokeAll((1..200).map { java.util.concurrent.Callable { verifier.begin("host"+it).attempt } })
+                .map { it.get() }
+            assertEquals(200,results.toSet().size)
+            assertEquals(200L,verifier.ticket().attempt)
+        } finally { pool.shutdownNow() }
     }
 }

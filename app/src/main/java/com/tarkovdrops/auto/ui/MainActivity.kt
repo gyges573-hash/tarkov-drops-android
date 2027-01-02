@@ -784,7 +784,6 @@ class MainActivity : AppCompatActivity() {
             val foundDates = mutableListOf<String>()
             val watchableDates = mutableListOf<String>()
             val campaignSummaries = linkedMapOf<String, String>()
-            var needsParticipantPage = false
             var participantRuleSummary: List<String> = emptyList()
             var totalSeenCampaigns = 0
             var loggedOut = false
@@ -807,7 +806,6 @@ class MainActivity : AppCompatActivity() {
                     loggedOut = true
                 } else if (gqlRes.ok) {
                     totalSeenCampaigns = maxOf(gqlRes.totalCampaignsOnTwitch, gqlRes.liveChannelsChecked)
-                    needsParticipantPage = CampaignRouting.needsPage(gqlRes.campaigns, targetGame, System.currentTimeMillis())
                     for (c in gqlRes.campaigns) {
                         val gTag = if (c.gameKey == "arena") "[아레나]" else "[본편]"
                         val statusTag = when {
@@ -818,7 +816,7 @@ class MainActivity : AppCompatActivity() {
                         val dropTag = c.watchableDropCount?.let { " · 시청 보상 ${it}개" }
                             ?: if (c.dropCount > 0) " · 보상 ${c.dropCount}개" else ""
                         val accessTag = when (c.channelAccess) {
-                            ChannelAccess.RESTRICTED -> "\n   지정 채널: ${c.allowedChannelLogins.joinToString(", ").ifBlank { "채널 정보 확인 중" }}"
+                            ChannelAccess.RESTRICTED -> "\n   지정 캠페인 · 참여 안내에 명시된 채널 확인 중"
                             ChannelAccess.ALL -> "\n   전체 참여 가능 방송"
                             ChannelAccess.UNKNOWN -> "\n   참여 채널 미확인"
                         }
@@ -839,8 +837,8 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                // Stage 2 (Fallback only if direct GQL failed): WebView /drops/campaigns
-                if (!loggedOut && (!gqlOk || needsParticipantPage || campaignSummaries.size > 1)) {
+                // Stage 2: even a single direct campaign may omit a second campaign.
+                if (!loggedOut) {
                     val rootView = findViewById<ViewGroup>(android.R.id.content)
                     var tempWv: BackgroundWebView? = null
                     try {
@@ -912,12 +910,17 @@ class MainActivity : AppCompatActivity() {
                                             "${CampaignScheduleParser.formatShortDateTime(endMs)}까지"
                                         else -> ""
                                     }
-                                    val statusTag = if (status.equals("UPCOMING", ignoreCase = true)) " (예정)" else ""
                                     val id = obj.optString("id", "")
                                     if (id.isBlank()) continue
                                     val c = TwitchGqlClient.parsePageCampaigns(org.json.JSONArray().put(obj), targetGame, System.currentTimeMillis()).firstOrNull()
+                                    val statusTag = when {
+                                        status.equals("UPCOMING", ignoreCase = true) -> " (예정)"
+                                        c?.hasWatchableDrops == false -> " (구독/이벤트)"
+                                        else -> ""
+                                    }
+                                    if (c?.hasWatchableDrops == true && endIso.isNotBlank() && endIso !in watchableDates) watchableDates.add(endIso)
                                     val accessTag = when (c?.channelAccess) {
-                                        ChannelAccess.RESTRICTED -> "\n   지정 채널: ${c.allowedChannelLogins.joinToString(", ").ifBlank { "채널 정보 확인 중" }}"
+                                        ChannelAccess.RESTRICTED -> "\n   지정 캠페인 · 참여 안내에 명시된 채널 확인 중"
                                         ChannelAccess.ALL -> "\n   전체 참여 가능 방송"
                                         else -> "\n   참여 채널 미확인"
                                     }
@@ -927,9 +930,12 @@ class MainActivity : AppCompatActivity() {
                                 }
                             }
                             val pageRules = CampaignRouting.parseRules(r.optJSONArray("participantRules"), targetGame)
-                            if (pageRules.isNotEmpty()) participantRuleSummary = pageRules.map { rule ->
+                            participantRuleSummary = pageRules.map { rule ->
                                 val tag = if (rule.gameKey == "arena") "[아레나]" else "[본편]"
                                 "$tag " + if (rule.unrestricted) "전체 참여 방송" else "지정 참여 채널: ${rule.logins.joinToString(", ")}"
+                            }
+                            if (r.optBoolean("participantScopeUnresolved", false)) {
+                                participantRuleSummary = participantRuleSummary + "일부 참여 방송인 확인 필요 · 일반 대상 추정하지 않음"
                             }
                             r.optJSONArray("endTimeTexts")?.let { arr ->
                                 for (i in 0 until arr.length()) {
@@ -941,7 +947,8 @@ class MainActivity : AppCompatActivity() {
 
                         delay(2_800L)
                         val campJs = TwitchScripts.checkTarkovCampaignJs(targetMode, expandMatching = true)
-                        for (step in 0 until 8) {
+                        var bottomChecks = 0
+                        for (step in 0 until 24) {
                             val r = evalJson(tempWv, campJs)
                             if (r?.optBoolean("loggedOut", false) == true) {
                                 loggedOut = true
@@ -959,9 +966,12 @@ class MainActivity : AppCompatActivity() {
                             // Do not stop on the first campaign; keep existing bounded scroll loop
                             // until the participant sections have been expanded and read.
                             // Continue through the bounded existing scroll passes; another campaign may follow.
-                            withContext(Dispatchers.Main) {
-                                tempWv.evaluateJavascript(TwitchScripts.scrollTwitchContainersJs(2400), null)
-                            }
+                            val position = evalJson(tempWv, TwitchScripts.SCROLL_CAMPAIGN_PAGE_STEP_JS)
+                            val settled = CampaignRouting.settledScanStep(position?.optInt("containers", -1) ?: -1,
+                                position?.optBoolean("bottom", false) == true, r != null,
+                                r?.optBoolean("expandedJustNow", true) != false, r?.optJSONArray("participantRules")?.length() ?: 0)
+                            bottomChecks = if (settled) bottomChecks + 1 else 0
+                            if (bottomChecks >= 2) break
                             delay(900L)
                         }
                     } catch (e: kotlinx.coroutines.CancellationException) {
@@ -1011,7 +1021,7 @@ class MainActivity : AppCompatActivity() {
             val earliestEnd = CampaignScheduleParser.findEarliestFutureEndMs(
                 if (watchableDates.isNotEmpty()) watchableDates else foundDates
             )
-            if (earliestEnd != null || campaignSummaries.isNotEmpty()) {
+            if (earliestEnd != null || campaignSummaries.isNotEmpty() || participantRuleSummary.isNotEmpty()) {
                 if (earliestEnd != null) {
                     prefs.knownCampaignEndMs = earliestEnd
                 }

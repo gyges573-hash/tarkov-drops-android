@@ -404,7 +404,7 @@ object TwitchGqlClient {
             for (i in 0 until arr.length()) {
                 val c = arr.optJSONObject(i) ?: continue
                 parseCampaignObject(c, targetGame, nowMs)?.let { item ->
-                    if (seenIds.add(item.id)) matched.add(item)
+                    if (seenIds.add(item.id)) matched.add(item) else { val at = matched.indexOfFirst { it.id == item.id }; matched[at] = mergeCampaign(matched[at], item) }
                 }
             }
 
@@ -445,7 +445,7 @@ object TwitchGqlClient {
                 for (j in 0 until camps.length()) {
                     val c = camps.optJSONObject(j) ?: continue
                     parseCampaignObject(c, targetGame, nowMs)?.let { parsedCamp ->
-                        if (seenIds.add(parsedCamp.id)) matched.add(parsedCamp)
+                        if (seenIds.add(parsedCamp.id)) matched.add(parsedCamp) else { val at = matched.indexOfFirst { it.id == parsedCamp.id }; matched[at] = mergeCampaign(matched[at], parsedCamp) }
                     }
                 }
             }
@@ -550,8 +550,7 @@ object TwitchGqlClient {
         if (allow.opt("isEnabled") == false) return ChannelAccess.ALL to emptyList()
         val channels = allow.optJSONArray("channels") ?: return ChannelAccess.UNKNOWN to emptyList()
         if (channels.length() == 0) {
-            return if (allow.opt("isEnabled") == true) ChannelAccess.ALL to emptyList()
-                else ChannelAccess.UNKNOWN to emptyList()
+            return ChannelAccess.UNKNOWN to emptyList()
         }
         val logins = (0 until channels.length()).mapNotNull { i ->
             val ch = channels.optJSONObject(i) ?: return@mapNotNull null
@@ -577,9 +576,15 @@ object TwitchGqlClient {
 
     internal fun mergeCampaign(base: GqlDropCampaign, update: GqlDropCampaign): GqlDropCampaign {
         require(base.id == update.id)
-        val access = if (update.channelAccess == ChannelAccess.UNKNOWN) base else update
+        val access = when {
+            update.channelAccess == ChannelAccess.UNKNOWN -> base
+            base.channelAccess == ChannelAccess.RESTRICTED && update.channelAccess == ChannelAccess.ALL -> base
+            base.channelAccess == ChannelAccess.RESTRICTED && update.channelAccess == ChannelAccess.RESTRICTED && update.allowedChannelLogins.isEmpty() -> base
+            else -> update
+        }
         val details = if (update.watchableDropCount != null) update else base
         return base.copy(
+            status = update.status,
             startAtMs = update.startAtMs ?: base.startAtMs,
             endAtMs = update.endAtMs ?: base.endAtMs,
             dropCount = details.dropCount,
