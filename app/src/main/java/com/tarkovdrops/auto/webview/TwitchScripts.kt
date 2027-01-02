@@ -1043,6 +1043,36 @@ object TwitchScripts {
         })();
     """.trimIndent()
 
+    // Campaign-only scroll with a viewport-overlap step. It reports the current
+    // bottom instead of treating the first matching card as the end of the list.
+    val SCROLL_CAMPAIGN_PAGE_STEP_JS = """
+        (function() {
+          const seen = new Set();
+          let more = false;
+          let count = 0;
+          const scroll = el => {
+            if (!el || seen.has(el)) return;
+            seen.add(el);
+            if (el.clientHeight < 80 || el.scrollHeight <= el.clientHeight + 2) return;
+            count++;
+            const end = el.scrollHeight - el.clientHeight;
+            const step = Math.max(64, Math.floor(el.clientHeight * 0.8));
+            el.scrollTop = Math.min(end, (el.scrollTop || 0) + step);
+            if (el.scrollTop < end - 2) more = true;
+          };
+          try {
+            scroll(document.scrollingElement);
+            for (const el of document.querySelectorAll('.simplebar-content-wrapper, .simplebar-scroll-content, [data-a-target="root-scroller"], .scrollable-area, main')) scroll(el);
+            for (const el of document.querySelectorAll('div, section')) {
+              if (el.clientHeight < 200 || el.scrollHeight <= el.clientHeight + 80) continue;
+              const oy = window.getComputedStyle ? window.getComputedStyle(el).overflowY : '';
+              if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') scroll(el);
+            }
+            return JSON.stringify({ bottom: !more, containers: count });
+          } catch (e) { return JSON.stringify({ bottom: false, containers: count }); }
+        })();
+    """.trimIndent()
+
     /**
      * Scans https://www.twitch.tv/drops/campaigns to detect whether Escape from Tarkov
      * and/or Escape from Tarkov: Arena official Drops campaigns are active.
@@ -1095,13 +1125,17 @@ object TwitchScripts {
               if (c.endAt && out.endTimeTexts.indexOf(c.endAt) === -1) {
                 out.endTimeTexts.push(c.endAt);
               }
-              if (statusUpper !== 'UPCOMING') {
-                if (c.gameKey === 'arena' && !out.arenaActive) {
+              const explicitlyNotWatchable = Array.isArray(c.timeBasedDrops) &&
+                !c.timeBasedDrops.some(d => Number(d.requiredMinutesWatched || 0) > 0);
+              if (statusUpper !== 'UPCOMING' && !explicitlyNotWatchable) {
+                if (c.gameKey === 'arena') {
                   out.arenaActive = true;
-                  out.arenaTitle = (c.name || 'Escape from Tarkov: Arena').slice(0, 110);
-                } else if (c.gameKey === 'eft' && !out.eftActive) {
+                  const title = (c.name || 'Escape from Tarkov: Arena').slice(0, 110);
+                  if (!out.arenaTitle.split(' / ').includes(title)) out.arenaTitle = [out.arenaTitle, title].filter(Boolean).join(' / ');
+                } else if (c.gameKey === 'eft') {
                   out.eftActive = true;
-                  out.eftTitle = (c.name || 'Escape from Tarkov').slice(0, 110);
+                  const title = (c.name || 'Escape from Tarkov').slice(0, 110);
+                  if (!out.eftTitle.split(' / ').includes(title)) out.eftTitle = [out.eftTitle, title].filter(Boolean).join(' / ');
                 }
               }
             }
@@ -1136,12 +1170,10 @@ object TwitchScripts {
               return g;
             };
 
+            const expandedButtons = new Set();
             const inspectContainerForAccordionAndDates = (el) => {
-              try {
-                if (el && typeof el.scrollIntoView === 'function') {
-                  el.scrollIntoView({ block: 'center' });
-                }
-              } catch (e) {}
+              // Do not scroll back to the first matching card on each scan.
+              // The service advances the page viewport to discover later cards.
               let cur = el;
               for (let k = 0; k < 6 && cur && cur !== main; k++) {
                 const t = cur.innerText || '';
@@ -1151,7 +1183,8 @@ object TwitchScripts {
                   const collapsedBtn = (cur.getAttribute && cur.getAttribute('aria-expanded') === 'false')
                     ? cur
                     : (cur.querySelector ? cur.querySelector('button[aria-expanded="false"]') : null);
-                  if (collapsedBtn) {
+                  if (collapsedBtn && !expandedButtons.has(collapsedBtn)) {
+                    expandedButtons.add(collapsedBtn);
                     try {
                       collapsedBtn.click();
                       out.expandedJustNow = true;
@@ -1173,7 +1206,7 @@ object TwitchScripts {
               }
             }
 
-            if ((!out.eftActive && !out.arenaActive) || out.endTimeTexts.length === 0) {
+            if (expandMatching || (!out.eftActive && !out.arenaActive) || out.endTimeTexts.length === 0) {
               const candidates = Array.from(main.querySelectorAll('h3, h4, h5, p, a, button, span'));
               for (const el of candidates) {
                 const href = el.getAttribute ? (el.getAttribute('href') || '') : '';

@@ -514,7 +514,9 @@ class DropsForegroundService : LifecycleService() {
             }
         }
 
-        val needParticipantPage = gqlRes.ok && CampaignRouting.needsPage(gqlRes.campaigns, targetGame, System.currentTimeMillis())
+        // A successful direct response can still be a partial campaign list (e.g. one reward-only card).
+        // Always reconcile the actual campaign page at startup when authentication succeeded.
+        val needParticipantPage = gqlRes.ok && !gqlRes.authExpired
         val directResult = result
         if (result == null || needParticipantPage) withScanViewport {
             var tempWebView: BackgroundWebView? = null
@@ -597,46 +599,9 @@ class DropsForegroundService : LifecycleService() {
                     withContext(Dispatchers.Main) {
                         tempWebView.loadUrl(TwitchConfig.TWITCH_CAMPAIGNS_URL)
                     }
-                    val js = TwitchScripts.checkTarkovCampaignJs(targetGame.jsMode, expandMatching = true)
-                    var prevCampaignCount = -1
-                    result = pollUntilReady(initialDelayMs = 2_200L, stepMs = 1_000L, maxAttempts = 4) {
-                        val r = evalWebViewJson(tempWebView, js)
-                        val cnt = r?.optInt("totalCampaigns", 0) ?: 0
-                        val stabilized = cnt > 0 && cnt == prevCampaignCount
-                        prevCampaignCount = cnt
-                        val ready = r != null && (
-                            r.optBoolean("loggedOut", false) ||
-                                r.optBoolean("active", false) ||
-                                stabilized
-                            )
-                        r to ready
-                    }
-                    if (result != null &&
-                        !result!!.optBoolean("active", false) &&
-                        !result!!.optBoolean("loggedOut", false)
-                    ) {
-                        val scrollJs = TwitchScripts.scrollTwitchContainersJs(2200)
-                        for (step in 0 until 3) {
-                            withContext(Dispatchers.Main) {
-                                tempWebView.evaluateJavascript(scrollJs, null)
-                            }
-                            delay(900L)
-                            val r2 = evalWebViewJson(tempWebView, js)
-                            if (r2 != null) {
-                                result = r2
-                                if (r2.optBoolean("active", false) || r2.optBoolean("loggedOut", false)) break
-                            }
-                        }
-                    }
-                    if (result != null && result!!.optBoolean("expandedJustNow", false)) {
-                        delay(1_100L)
-                        val expandedRes = evalWebViewJson(
-                            tempWebView,
-                            TwitchScripts.checkTarkovCampaignJs(targetGame.jsMode, expandMatching = false)
-                        )
-                        if (expandedRes != null) result = expandedRes
-                    }
-                    if (result?.optBoolean("active", false) != true && result?.optBoolean("loggedOut", false) != true && directoryResult != null) result = directoryResult
+                    result = scanCampaignPageAll(tempWebView, targetGame)
+                    // Keep directory activity AND page metadata, even if the page is only partially loaded.
+                    result = CampaignRouting.mergePageCheck(directoryResult, result)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -1619,7 +1584,9 @@ class DropsForegroundService : LifecycleService() {
         if (fetch.authExpired) return // existing inventory path handles login/error
         var campaigns = fetch.campaigns
         var rules: List<ParticipantRule>? = null
-        if (!fetch.ok || CampaignRouting.needsPage(campaigns, target, System.currentTimeMillis())) {
+        // Reconcile the campaign page on the existing bounded refresh cadence; a known
+        // unrestricted direct result does not prove no other campaign exists.
+        run {
             withScanViewport {
                 var wv: BackgroundWebView? = null
                 try {
@@ -1633,16 +1600,7 @@ class DropsForegroundService : LifecycleService() {
                             loadUrl(TwitchConfig.TWITCH_CAMPAIGNS_URL)
                         }
                     }
-                    val js = TwitchScripts.checkTarkovCampaignJs(target.jsMode, expandMatching = true)
-                    var pageResult = pollUntilReady(initialDelayMs = 2_200L, stepMs = 1_000L, maxAttempts = 4) {
-                        val r = evalWebViewJson(wv, js)
-                        r to (r?.optBoolean("loggedOut", false) == true || r?.optBoolean("expandedJustNow", false) == true ||
-                            (r?.optJSONArray("gqlCampaigns")?.length() ?: 0) > 0)
-                    }
-                    if (pageResult?.optBoolean("expandedJustNow", false) == true) {
-                        delay(1_100L)
-                        pageResult = evalWebViewJson(wv, TwitchScripts.checkTarkovCampaignJs(target.jsMode, expandMatching = false)) ?: pageResult
-                    }
+                    val pageResult = scanCampaignPageAll(wv, target)
                     if (pageResult != null && !pageResult.optBoolean("loggedOut", false)) {
                         campaigns = CampaignRouting.merge(campaigns,
                             TwitchGqlClient.parsePageCampaigns(pageResult.optJSONArray("gqlCampaigns"), target, System.currentTimeMillis()))
@@ -1779,6 +1737,39 @@ class DropsForegroundService : LifecycleService() {
             if (slug.isNotEmpty()) list.add(slug)
         }
         return list
+    }
+
+    // Reuse the existing page/DOM scanner. Never stop just because the first
+    // matching campaign is active: other cards can be farther down the page.
+    private suspend fun scanCampaignPageAll(wv: BackgroundWebView?, target: TargetGame): JSONObject? {
+        val expand = TwitchScripts.checkTarkovCampaignJs(target.jsMode, expandMatching = true)
+        val inspect = TwitchScripts.checkTarkovCampaignJs(target.jsMode, expandMatching = false)
+        var result: JSONObject? = null
+        var bottomChecks = 0
+        // Bound the whole optional scan, including slow WebView callbacks. Keep the
+        // last successful partial result on timeout rather than blocking inventory polling.
+        val completed = withTimeoutOrNull(30_000L) {
+            pollUntilReady(initialDelayMs = 2_200L, stepMs = 1_000L, maxAttempts = 4) {
+                val r = evalWebViewJson(wv, expand)
+                if (r != null) result = r
+                r to (r?.optBoolean("loggedOut", false) == true)
+            }
+            if (result?.optBoolean("loggedOut", false) == true) return@withTimeoutOrNull true
+            for (step in 0 until 24) {
+                val state = evalWebViewJson(wv, TwitchScripts.SCROLL_CAMPAIGN_PAGE_STEP_JS)
+                delay(900L)
+                result = evalWebViewJson(wv, expand) ?: result
+                if (result?.optBoolean("loggedOut", false) == true) return@withTimeoutOrNull true
+                // Two bottom readings allow newly expanded/lazy-loaded content to grow.
+                bottomChecks = if (state?.optBoolean("bottom", false) == true) bottomChecks + 1 else 0
+                if (bottomChecks >= 2) break
+            }
+            delay(1_100L)
+            result = evalWebViewJson(wv, inspect) ?: result
+            bottomChecks >= 2
+        } ?: false
+        if (!completed) DropsStateRepository.log("캠페인 목록 일부 추가 확인 필요 · 확인된 정보 유지")
+        return result
     }
 
     private suspend fun <T> pollUntilReady(
@@ -2491,9 +2482,7 @@ class DropsForegroundService : LifecycleService() {
             activeWatchableIds.any { it !in prefs.completedCampaignIds }
 
         if (rolledToNewDay || hasNewGqlCampaignId) {
-            if (CampaignRouting.needsPage(gqlQuick.campaigns, targetGame, System.currentTimeMillis())) {
-                refreshCampaignRouting(targetGame, gqlQuick)
-            }
+            refreshCampaignRouting(targetGame, gqlQuick)
             pausedAfterAllDropsCompleted = false
             peakTotalDropCount = 0
             completedCampaignSignature = ""
@@ -2561,16 +2550,7 @@ class DropsForegroundService : LifecycleService() {
                     withContext(Dispatchers.Main) {
                         tempWebView.loadUrl(TwitchConfig.TWITCH_CAMPAIGNS_URL)
                     }
-                    val campJs = TwitchScripts.checkTarkovCampaignJs(targetGame.jsMode)
-                    campResult = pollUntilReady(initialDelayMs = 3_000L, stepMs = 1_500L, maxAttempts = 4) {
-                        val r = evalWebViewJson(tempWebView, campJs)
-                        val ready = r != null && (
-                            r.optBoolean("loggedOut", false) ||
-                                r.optBoolean("active", false) ||
-                                r.optInt("totalCampaigns", 0) >= 8
-                            )
-                        r to ready
-                    }
+                    campResult = scanCampaignPageAll(tempWebView, targetGame)
                 }
             } finally {
                 withContext(NonCancellable + Dispatchers.Main.immediate) {

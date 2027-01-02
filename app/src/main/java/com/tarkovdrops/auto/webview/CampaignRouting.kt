@@ -112,11 +112,17 @@ internal object CampaignRouting {
         if (!matches(gameKey, target)) return emptyList()
         val pending = restricted(campaigns, target, now).filter { it.gameKey == gameKey }
         val allPending = active(campaigns, target, now).filter { it.gameKey == gameKey && it.watchProgress != WatchProgress.COMPLETE }
-        // Unidentified DOM cards are a fallback for routing only, never completion accounting.
-        val page = if (active(campaigns, target, now).none { it.gameKey == gameKey } || allPending.any { it.channelAccess == ChannelAccess.UNKNOWN ||
-                (it.channelAccess == ChannelAccess.RESTRICTED && it.allowedChannelLogins.isEmpty()) }) {
-            rules.filter { it.gameKey == gameKey }
-        } else emptyList()
+        // Explicit page rows may describe campaigns missing from a partial direct list.
+        // Do not discard them just because one unrestricted campaign is known.
+        // Exact completed or non-watchable participant lists must not reintroduce a finished route.
+        val known = campaigns.filter { it.gameKey == gameKey && it.isActiveAt(now) }
+        val page = rules.filter { rule ->
+            rule.gameKey == gameKey && !known.any { c ->
+                c.channelAccess == ChannelAccess.RESTRICTED && rule.logins.isNotEmpty() &&
+                    c.allowedChannelLogins.toSet() == rule.logins.toSet() &&
+                    (!c.hasWatchableDrops || c.watchProgress == WatchProgress.COMPLETE)
+            }
+        }
         val preference = userPreference.map { it.lowercase(Locale.ROOT) }
         val channels = (pending.flatMap { it.allowedChannelLogins } + page.flatMap { it.logins }).distinct()
         fun covered(login: String, campaign: GqlDropCampaign) = when (campaign.channelAccess) {
@@ -124,8 +130,16 @@ internal object CampaignRouting {
             ChannelAccess.ALL -> true
             ChannelAccess.UNKNOWN -> false
         }
+        // An unmatched page row contributes evidence that isn't in the GQL list.
+        // Matching rows are not counted twice; page rules never affect completion state.
+        val unmatchedPage = page.filter { rule -> allPending.none { c ->
+            if (rule.unrestricted) c.channelAccess == ChannelAccess.ALL
+            else c.channelAccess == ChannelAccess.RESTRICTED &&
+                c.allowedChannelLogins.toSet() == rule.logins.toSet()
+        } }
         return channels.sortedWith(compareByDescending<String> { login ->
-            maxOf(allPending.count { covered(login, it) }, page.count { it.unrestricted || login in it.logins })
+            allPending.count { covered(login, it) } +
+                unmatchedPage.count { it.unrestricted || login in it.logins }
         }.thenByDescending { login -> pending.count { login in it.allowedChannelLogins } }
             .thenBy { login -> pending.filter { login in it.allowedChannelLogins }.minOfOrNull { it.endAtMs ?: Long.MAX_VALUE } ?: Long.MAX_VALUE }
             .thenBy { login -> preference.indexOf(login).let { if (it < 0) Int.MAX_VALUE else it } }

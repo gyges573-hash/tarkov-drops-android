@@ -102,6 +102,33 @@ class CampaignRoutingTest {
         assertTrue(CampaignRouting.blocksCompletion(listOf(regular,extra.copy(watchProgress=WatchProgress.PENDING)), TargetGame.BOTH, now, 15, false))
         assertFalse(CampaignRouting.blocksCompletion(listOf(regular,extra.copy(watchableDropCount=null)), TargetGame.BOTH, now, 10, true))
     }
+
+    @Test fun partialDirectUnrestrictedListStillUsesAllCampaignPageParticipants() {
+        val general = campaign("general", ChannelAccess.ALL)
+        val subOnly = campaign("subscription", ChannelAccess.ALL).copy(hasWatchableDrops=false, watchableDropCount=0)
+        val rules = listOf(ParticipantRule("eft", listOf("futurehost", "sharedhost"), false),
+            ParticipantRule("eft", listOf("sharedhost", "anotherhost"), false),
+            ParticipantRule("eft", emptyList(), true))
+        assertEquals("sharedhost", CampaignRouting.preferredChannels(listOf(general,subOnly), TargetGame.BOTH, now, "eft",
+            listOf("ordinary"), rules).first())
+    }
+
+    @Test fun knownRestrictedPlusUnseenPageCampaignRanksOverlap() {
+        val known = campaign("existing", ChannelAccess.RESTRICTED, listOf("earlier", "shared"))
+        val rules = listOf(ParticipantRule("eft", listOf("earlier", "shared"), false),
+            ParticipantRule("eft", listOf("shared", "later"), false))
+        assertEquals("shared", CampaignRouting.preferredChannels(listOf(known), TargetGame.BOTH, now, "eft",
+            listOf("earlier"), rules).first())
+    }
+
+    @Test fun completedOrNonWatchableKnownParticipantListsAreNotReintroduced() {
+        val done = campaign("done", ChannelAccess.RESTRICTED, listOf("finished"), progress=WatchProgress.COMPLETE)
+        val sub = campaign("sub", ChannelAccess.RESTRICTED, listOf("subscriber")).copy(hasWatchableDrops=false)
+        val rules = listOf(ParticipantRule("eft", listOf("finished"), false),
+            ParticipantRule("eft", listOf("subscriber"), false), ParticipantRule("eft", listOf("newhost"), false),
+            ParticipantRule("arena", listOf("othergame"), false))
+        assertEquals(listOf("newhost"), CampaignRouting.preferredChannels(listOf(done,sub), TargetGame.EFT_ONLY, now, "eft", rules=rules))
+    }
     @Test fun partialPageCannotEraseConfirmedOtherGameOrDates() {
         val direct = JSONObject("""{"active":true,"eftActive":true,"arenaActive":true,"eftTitle":"A","arenaTitle":"B","endTimeTexts":["one","two"],"totalCampaigns":4}""")
         val page = JSONObject("""{"active":true,"eftActive":true,"arenaActive":false,"eftTitle":"C","endTimeTexts":["three"],"totalCampaigns":1}""")
