@@ -12,6 +12,9 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
 
+enum class ChannelAccess { UNKNOWN, ALL, RESTRICTED }
+enum class WatchProgress { UNKNOWN, PENDING, COMPLETE }
+
 data class GqlDropCampaign(
     val id: String,
     val gameKey: String, // "eft" or "arena"
@@ -21,7 +24,11 @@ data class GqlDropCampaign(
     val startAtMs: Long?,
     val endAtMs: Long?,
     val dropCount: Int = 0,
-    val hasWatchableDrops: Boolean = true
+    val hasWatchableDrops: Boolean = true,
+    val channelAccess: ChannelAccess = ChannelAccess.UNKNOWN,
+    val allowedChannelLogins: List<String> = emptyList(),
+    val watchableDropCount: Int? = null,
+    val watchProgress: WatchProgress = WatchProgress.UNKNOWN
 )
 
 data class GqlCampaignFetchResult(
@@ -499,6 +506,26 @@ object TwitchGqlClient {
         if (endMs != null && endMs <= nowMs - 60_000L) return null
 
         val id = c.optString("id", "").ifBlank { "$gKey:$cName:${endMs ?: 0L}" }
+        val (access, allowedLogins) = parseChannelAccess(c)
+        val watchDrops = dropsArr?.let { arr ->
+            (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+                .filter { it.optInt("requiredMinutesWatched", 0) > 0 }
+        }
+        val progressStates = watchDrops.orEmpty().map { drop ->
+            val own = drop.optJSONObject("self")
+            val required = drop.optInt("requiredMinutesWatched", 0)
+            val minutes = own?.optInt("currentMinutesWatched", -1) ?: -1
+            when {
+                own?.optBoolean("isClaimed", false) == true || minutes >= required -> WatchProgress.COMPLETE
+                minutes >= 0 -> WatchProgress.PENDING
+                else -> WatchProgress.UNKNOWN
+            }
+        }
+        val progress = when {
+            progressStates.isNotEmpty() && progressStates.all { it == WatchProgress.COMPLETE } -> WatchProgress.COMPLETE
+            progressStates.any { it == WatchProgress.PENDING } -> WatchProgress.PENDING
+            else -> WatchProgress.UNKNOWN
+        }
         return GqlDropCampaign(
             id = id,
             gameKey = gKey,
@@ -510,7 +537,57 @@ object TwitchGqlClient {
             startAtMs = startMs,
             endAtMs = endMs,
             dropCount = dropCount,
-            hasWatchableDrops = hasWatchable
+            hasWatchableDrops = hasWatchable,
+            channelAccess = access,
+            allowedChannelLogins = allowedLogins,
+            watchableDropCount = watchDrops?.size,
+            watchProgress = progress
+        )
+    }
+
+    internal fun parseChannelAccess(c: JSONObject): Pair<ChannelAccess, List<String>> {
+        val allow = c.optJSONObject("allow") ?: return ChannelAccess.UNKNOWN to emptyList()
+        if (allow.opt("isEnabled") == false) return ChannelAccess.ALL to emptyList()
+        val channels = allow.optJSONArray("channels") ?: return ChannelAccess.UNKNOWN to emptyList()
+        if (channels.length() == 0) {
+            return if (allow.opt("isEnabled") == true) ChannelAccess.ALL to emptyList()
+                else ChannelAccess.UNKNOWN to emptyList()
+        }
+        val logins = (0 until channels.length()).mapNotNull { i ->
+            val ch = channels.optJSONObject(i) ?: return@mapNotNull null
+            ch.optString("login", "").ifBlank { ch.optString("name", "") }
+                .trim().lowercase(Locale.ROOT).takeIf { it.matches(Regex("[a-z0-9_]{2,30}")) }
+        }.distinct()
+        // An enabled nonempty ACL is restricted even if the response supplied IDs only.
+        return ChannelAccess.RESTRICTED to logins
+    }
+
+    /** Data observed from the existing /drops/campaigns WebView, not a new API. */
+    internal fun parsePageCampaigns(raw: JSONArray?, targetGame: TargetGame, nowMs: Long): List<GqlDropCampaign> {
+        if (raw == null) return emptyList()
+        val items = linkedMapOf<String, GqlDropCampaign>()
+        for (i in 0 until raw.length()) {
+            val obj = raw.optJSONObject(i) ?: continue
+            if (obj.optString("id", "").isBlank()) continue
+            val item = parseCampaignObject(obj, targetGame, nowMs) ?: continue
+            items[item.id] = items[item.id]?.let { mergeCampaign(it, item) } ?: item
+        }
+        return items.values.toList()
+    }
+
+    internal fun mergeCampaign(base: GqlDropCampaign, update: GqlDropCampaign): GqlDropCampaign {
+        require(base.id == update.id)
+        val access = if (update.channelAccess == ChannelAccess.UNKNOWN) base else update
+        val details = if (update.watchableDropCount != null) update else base
+        return base.copy(
+            startAtMs = update.startAtMs ?: base.startAtMs,
+            endAtMs = update.endAtMs ?: base.endAtMs,
+            dropCount = details.dropCount,
+            hasWatchableDrops = details.hasWatchableDrops,
+            channelAccess = access.channelAccess,
+            allowedChannelLogins = access.allowedChannelLogins,
+            watchableDropCount = details.watchableDropCount,
+            watchProgress = if (update.watchProgress != WatchProgress.UNKNOWN) update.watchProgress else base.watchProgress
         )
     }
 

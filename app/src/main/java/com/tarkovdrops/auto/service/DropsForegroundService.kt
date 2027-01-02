@@ -38,10 +38,17 @@ import com.tarkovdrops.auto.data.ServiceMode
 import com.tarkovdrops.auto.data.TargetGame
 import com.tarkovdrops.auto.ui.MainActivity
 import com.tarkovdrops.auto.webview.BackgroundWebView
+import com.tarkovdrops.auto.webview.CampaignRouting
+import com.tarkovdrops.auto.webview.GqlDropCampaign
+import com.tarkovdrops.auto.webview.ParticipantRule
+import com.tarkovdrops.auto.webview.SeenCampaign
+import com.tarkovdrops.auto.webview.GqlCampaignFetchResult
+import com.tarkovdrops.auto.webview.isActiveAt
 import com.tarkovdrops.auto.webview.ResourceBlocker
 import com.tarkovdrops.auto.webview.TwitchConfig
 import com.tarkovdrops.auto.webview.TwitchGqlClient
 import com.tarkovdrops.auto.webview.TwitchScripts
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -126,6 +133,12 @@ class DropsForegroundService : LifecycleService() {
     private var pausedAfterAllDropsCompleted: Boolean = false
     private var completedCampaignSignature: String = ""
     private var lastSeenWatchableCampaignIds: Set<String> = emptySet()
+    @Volatile private var routingCampaigns: List<GqlDropCampaign> = emptyList()
+    private var routingSeen: List<SeenCampaign> = emptyList()
+    @Volatile private var routingPageRules: List<ParticipantRule> = emptyList()
+    @Volatile private var routingUpdatedAt = 0L
+    @Volatile private var routingPageAt = 0L
+    private var lastRoutingRefreshAttempt = 0L
     private var pausedNetworkReason: String = ""
     private var lastCheckTimeStr: String = ""
     private var nextCheckTimeStr: String = ""
@@ -466,10 +479,11 @@ class DropsForegroundService : LifecycleService() {
             activeChannel?.let { add(it) }
         }
         val gqlRes = TwitchGqlClient.fetchDropsCampaigns(targetGame, extraLogins = extraLogins)
+        if (gqlRes.ok) rememberRouting(gqlRes.campaigns, null, targetGame)
         if (gqlRes.authExpired) {
             result = JSONObject().put("loggedOut", true)
         } else if (gqlRes.ok && (gqlRes.campaigns.isNotEmpty() || gqlRes.totalCampaignsOnTwitch > 0)) {
-            val activeWatchable = gqlRes.campaigns.filter { it.status != "UPCOMING" && it.hasWatchableDrops }
+            val activeWatchable = CampaignRouting.active(routingCampaigns, targetGame, System.currentTimeMillis())
             lastSeenWatchableCampaignIds = activeWatchable.map { it.id }.toSet()
             val eftCamps = activeWatchable.filter { it.gameKey == "eft" }
             val arenaCamps = activeWatchable.filter { it.gameKey == "arena" }
@@ -492,15 +506,17 @@ class DropsForegroundService : LifecycleService() {
                     put("active", isActive)
                     put("eftActive", eftActive)
                     put("arenaActive", arenaActive)
-                    put("eftTitle", eftCamps.firstOrNull()?.name ?: "")
-                    put("arenaTitle", arenaCamps.firstOrNull()?.name ?: "")
+                    put("eftTitle", eftCamps.joinToString(" / ") { it.name })
+                    put("arenaTitle", arenaCamps.joinToString(" / ") { it.name })
                     put("totalCampaigns", gqlRes.totalCampaignsOnTwitch)
                     put("endTimeTexts", endArr)
                 }
             }
         }
 
-        if (result == null) withScanViewport {
+        val needParticipantPage = gqlRes.ok && CampaignRouting.needsPage(gqlRes.campaigns, targetGame, System.currentTimeMillis())
+        val directResult = result
+        if (result == null || needParticipantPage) withScanViewport {
             var tempWebView: BackgroundWebView? = null
             try {
                 tempWebView = withContext(Dispatchers.Main) {
@@ -529,7 +545,7 @@ class DropsForegroundService : LifecycleService() {
                 val checkEft = targetGame != TargetGame.ARENA_ONLY
                 val checkArena = targetGame != TargetGame.EFT_ONLY
 
-                if (checkEft) {
+                if (checkEft && !needParticipantPage) {
                     withContext(Dispatchers.Main) {
                         tempWebView.loadUrl(TwitchConfig.TARKOV_DROPS_DIRECTORY_URL)
                     }
@@ -546,7 +562,7 @@ class DropsForegroundService : LifecycleService() {
                     }
                 }
 
-                if (!dirEftActive && checkArena) {
+                if (!dirEftActive && checkArena && !needParticipantPage) {
                     withContext(Dispatchers.Main) {
                         tempWebView.loadUrl(TwitchConfig.ARENA_DROPS_DIRECTORY_URL)
                     }
@@ -573,7 +589,9 @@ class DropsForegroundService : LifecycleService() {
                         put("arenaTitle", if (dirArenaActive) "Escape from Tarkov: Arena DropsEnabled 라이브 감지" else "")
                         put("totalCampaigns", 0)
                     }
-                } else {
+                }
+                val directoryResult = result
+                if (result == null || needParticipantPage || !gqlRes.ok) {
                     // Stage 2 (Fallback): Check /drops/campaigns directly (catches brand-new campaigns with few live streamers
                     // and expands matching Tarkov/Arena accordions for exact schedule dates).
                     withContext(Dispatchers.Main) {
@@ -618,7 +636,13 @@ class DropsForegroundService : LifecycleService() {
                         )
                         if (expandedRes != null) result = expandedRes
                     }
+                    if (result?.optBoolean("active", false) != true && result?.optBoolean("loggedOut", false) != true && directoryResult != null) result = directoryResult
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Optional participant metadata failure: keep the already known campaign and existing retry flow.
+                result = directResult ?: result
             } finally {
                 withContext(NonCancellable + Dispatchers.Main.immediate) {
                     tempWebView?.let { wv ->
@@ -634,7 +658,15 @@ class DropsForegroundService : LifecycleService() {
             }
         }
 
-        val res = result
+        val page = result
+        if (page != null && !page.optBoolean("loggedOut", false)) {
+            val pageCampaigns = TwitchGqlClient.parsePageCampaigns(page.optJSONArray("gqlCampaigns"), targetGame, System.currentTimeMillis())
+            val pageRules = CampaignRouting.parseRules(page.optJSONArray("participantRules"), targetGame)
+            if (pageCampaigns.isNotEmpty() || pageRules.isNotEmpty()) {
+                rememberRouting(CampaignRouting.merge(gqlRes.campaigns, pageCampaigns), pageRules, targetGame)
+            }
+        }
+        val res = CampaignRouting.mergePageCheck(directResult, result)
         if (res == null) {
             currentMode = ServiceMode.WAITING_FOR_DROPS
             lastCheckTimeStr = formatTimeOffset(0L)
@@ -1546,6 +1578,101 @@ class DropsForegroundService : LifecycleService() {
         }
     }
 
+    private fun rememberRouting(campaigns: List<GqlDropCampaign>, pageRules: List<ParticipantRule>?, target: TargetGame) {
+        val now = System.currentTimeMillis()
+        routingSeen = CampaignRouting.retainPartial(routingSeen, campaigns, target, now)
+        routingCampaigns = routingSeen.map { it.campaign }
+        if (!pageRules.isNullOrEmpty()) { routingPageRules = pageRules; routingPageAt = now }
+        else if (now - routingPageAt > 15 * 60_000L) routingPageRules = emptyList()
+        routingUpdatedAt = now
+        lastRoutingRefreshAttempt = now
+        val ids = CampaignRouting.active(routingCampaigns, target, now).map { it.id }.toSet()
+        if (ids.isNotEmpty()) lastSeenWatchableCampaignIds = ids
+    }
+
+    private fun routingPreferences(target: TargetGame, now: Long): List<String> {
+        if (now - routingUpdatedAt > 15 * 60_000L) return emptyList()
+        val game = when (target) {
+            TargetGame.EFT_ONLY -> "eft"
+            TargetGame.ARENA_ONLY -> "arena"
+            TargetGame.BOTH -> preferredBothGameKey
+        }
+        return CampaignRouting.preferredChannels(routingCampaigns, target, now, game,
+            prefs.preferredStreamersList(), routingPageRules.takeIf { now - routingPageAt <= 15 * 60_000L }.orEmpty())
+    }
+
+    private suspend fun refreshCampaignRouting(target: TargetGame, prefetched: GqlCampaignFetchResult? = null) {
+        try {
+            refreshCampaignRoutingInternal(target, prefetched)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            DropsStateRepository.log("참여 채널 추가 조회 실패 · 기존 시청 유지")
+        }
+    }
+
+    private suspend fun refreshCampaignRoutingInternal(target: TargetGame, prefetched: GqlCampaignFetchResult?) {
+        lastRoutingRefreshAttempt = System.currentTimeMillis()
+        val previous = routingPreferences(target, lastRoutingRefreshAttempt)
+        val fetch = prefetched ?: TwitchGqlClient.fetchDropsCampaigns(target,
+            extraLogins = prefs.preferredStreamersList() + listOfNotNull(activeChannel))
+        if (fetch.authExpired) return // existing inventory path handles login/error
+        var campaigns = fetch.campaigns
+        var rules: List<ParticipantRule>? = null
+        if (!fetch.ok || CampaignRouting.needsPage(campaigns, target, System.currentTimeMillis())) {
+            withScanViewport {
+                var wv: BackgroundWebView? = null
+                try {
+                    wv = withContext(Dispatchers.Main) {
+                        ensureOverlayContainer()
+                        createManagedWebView(isWatchView = false, useResourceBlocker = true).apply {
+                            setStealthImageBlocking(true)
+                            alpha = if (prefs.showPreview) 0.01f else 0.5f
+                            overlayContainer?.addView(this, 0, FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                            loadUrl(TwitchConfig.TWITCH_CAMPAIGNS_URL)
+                        }
+                    }
+                    val js = TwitchScripts.checkTarkovCampaignJs(target.jsMode, expandMatching = true)
+                    var pageResult = pollUntilReady(initialDelayMs = 2_200L, stepMs = 1_000L, maxAttempts = 4) {
+                        val r = evalWebViewJson(wv, js)
+                        r to (r?.optBoolean("loggedOut", false) == true || r?.optBoolean("expandedJustNow", false) == true ||
+                            (r?.optJSONArray("gqlCampaigns")?.length() ?: 0) > 0)
+                    }
+                    if (pageResult?.optBoolean("expandedJustNow", false) == true) {
+                        delay(1_100L)
+                        pageResult = evalWebViewJson(wv, TwitchScripts.checkTarkovCampaignJs(target.jsMode, expandMatching = false)) ?: pageResult
+                    }
+                    if (pageResult != null && !pageResult.optBoolean("loggedOut", false)) {
+                        campaigns = CampaignRouting.merge(campaigns,
+                            TwitchGqlClient.parsePageCampaigns(pageResult.optJSONArray("gqlCampaigns"), target, System.currentTimeMillis()))
+                        rules = CampaignRouting.parseRules(pageResult.optJSONArray("participantRules"), target)
+                    }
+                } finally {
+                    withContext(NonCancellable + Dispatchers.Main.immediate) {
+                        wv?.let { view ->
+                            try { view.stopLoading(); view.loadUrl("about:blank"); overlayContainer?.removeView(view); view.destroy() }
+                            catch (_: Exception) { }
+                        }
+                    }
+                }
+            }
+        }
+        if (!fetch.ok && campaigns.isEmpty() && rules.isNullOrEmpty()) return
+        rememberRouting(campaigns, rules, target)
+        val now = System.currentTimeMillis()
+        val candidates = routingPreferences(target, now).filter { !isOnCooldown(it, now) }
+        // No forced switch on lookup failure or an unchanged eligible channel.
+        val current = activeChannel
+        if (currentMode == ServiceMode.WATCHING && current != null && candidates.isNotEmpty() &&
+            current.lowercase(Locale.ROOT) != candidates.first() &&
+            (current.lowercase(Locale.ROOT) !in candidates || previous.firstOrNull() != candidates.first())) {
+            DropsStateRepository.log("지정 채널 드롭스 감지 · 참여 가능한 채널 우선 확인")
+            activeChannel = null
+            instantSwitchSignal.trySend(Unit)
+        }
+    }
+
     private suspend fun findAndOpenTargetChannel() = watchMutex.withLock {
         val targetGame = prefs.targetGame
         isHealthyStreaming = false
@@ -1562,9 +1689,11 @@ class DropsForegroundService : LifecycleService() {
         }
 
         val now = System.currentTimeMillis()
-        val preferred = prefs.preferredStreamersList().filter { !isOnCooldown(it, now) }
+        val campaignPreferred = routingPreferences(targetGame, now)
+        val preferred = (campaignPreferred + prefs.preferredStreamersList())
+            .distinct().filter { !isOnCooldown(it, now) }
         for (candidate in preferred) {
-            DropsStateRepository.log("선호 채널 확인: $candidate")
+            DropsStateRepository.log(if (candidate in campaignPreferred) "캠페인 참여 채널 확인: $candidate" else "선호 채널 확인: $candidate")
             loadWatchUrl(TwitchConfig.channelUrl(candidate))
             val health = pollUntilReady(initialDelayMs = 2_500L, stepMs = 1_500L, maxAttempts = 5) {
                 val h = evalWatchJson(TwitchScripts.checkStreamHealthJs(targetGame.jsMode))
@@ -1798,6 +1927,10 @@ class DropsForegroundService : LifecycleService() {
         if (!allowed || !TwitchConfig.isLoggedIn()) return@withLock
 
         val targetGame = prefs.targetGame
+        if (currentMode == ServiceMode.WATCHING &&
+            (manual || System.currentTimeMillis() - lastRoutingRefreshAttempt >= CAMPAIGN_POLL_INTERVAL_MS)) {
+            refreshCampaignRouting(targetGame)
+        }
         if (manual) {
             DropsStateRepository.log("인벤토리 확인 중")
         }
@@ -2003,14 +2136,17 @@ class DropsForegroundService : LifecycleService() {
                     isHealthyStreaming &&
                     healthyElapsedMs >= 120_000L
 
-                val looksAllCompleted = (
+                val restrictedPending = nowMs - routingUpdatedAt <= 15 * 60_000L &&
+                    CampaignRouting.blocksCompletion(routingCampaigns, targetGame, nowMs, rawTotal, targetFound)
+                if (restrictedPending && inProgressCount == 0) currentInventoryIntervalMs = 60_000L
+                val looksAllCompleted = !restrictedPending && ((
                     targetFound &&
                         inProgressCount == 0 &&
                         !eftInProgress &&
                         !arenaInProgress &&
                         (finalReadyCount > 0 || effectiveTotal > 0) &&
                         (peakTotalDropCount == 0 || rawTotal >= peakTotalDropCount || (readyToClaim + claimedInCampaign) >= peakTotalDropCount)
-                    ) || alreadyAllClaimedToday
+                    ) || alreadyAllClaimedToday)
 
                 if (looksAllCompleted) {
                     if (allDoneConfirmStreak == 0 || (nowMs - lastAllDoneConfirmAtMs) >= 45_000L) {
@@ -2069,6 +2205,15 @@ class DropsForegroundService : LifecycleService() {
 
                 val summaries = result.optJSONArray("progressSummaries")
                 val progressText = buildString {
+                    val activeCampaigns = CampaignRouting.active(routingCampaigns, targetGame, nowMs)
+                    if (activeCampaigns.size > 1) {
+                        val knownRewards = activeCampaigns.mapNotNull { it.watchableDropCount }.sum()
+                        append("캠페인 ${activeCampaigns.size}개")
+                        if (activeCampaigns.all { it.watchableDropCount != null }) append(" · 시청 보상 ${knownRewards}개")
+                        else append(" · 일부 보상 수 미확인")
+                        append("\n")
+                    }
+                    if (restrictedPending && inProgressCount == 0) append("지정 채널 캠페인 완료 여부 재확인 중\n")
                     if (effectiveTotal > 0) {
                         append("진행 현황: 총 ${effectiveTotal}개 중 ${effectiveCompleted}개 달성")
                         if (inProgressCount > 0) append(" (${inProgressCount}개 남음)")
@@ -2335,8 +2480,9 @@ class DropsForegroundService : LifecycleService() {
             handleLoginExpired()
             return@withLock
         }
+        if (gqlQuick.ok) rememberRouting(gqlQuick.campaigns, null, targetGame)
         val activeWatchableIds = if (gqlQuick.ok) {
-            gqlQuick.campaigns.filter { it.status != "UPCOMING" && it.hasWatchableDrops }.map { it.id }.toSet()
+            CampaignRouting.active(gqlQuick.campaigns, targetGame, System.currentTimeMillis()).map { it.id }.toSet()
         } else {
             emptySet()
         }
@@ -2345,6 +2491,9 @@ class DropsForegroundService : LifecycleService() {
             activeWatchableIds.any { it !in prefs.completedCampaignIds }
 
         if (rolledToNewDay || hasNewGqlCampaignId) {
+            if (CampaignRouting.needsPage(gqlQuick.campaigns, targetGame, System.currentTimeMillis())) {
+                refreshCampaignRouting(targetGame, gqlQuick)
+            }
             pausedAfterAllDropsCompleted = false
             peakTotalDropCount = 0
             completedCampaignSignature = ""
@@ -2438,6 +2587,11 @@ class DropsForegroundService : LifecycleService() {
             }
         }
 
+        campResult?.takeUnless { it.optBoolean("loggedOut", false) }?.let { pageResult ->
+            val page = TwitchGqlClient.parsePageCampaigns(pageResult.optJSONArray("gqlCampaigns"), targetGame, System.currentTimeMillis())
+            val rules = CampaignRouting.parseRules(pageResult.optJSONArray("participantRules"), targetGame)
+            if (page.isNotEmpty() || rules.isNotEmpty()) rememberRouting(CampaignRouting.merge(gqlQuick.campaigns, page), rules, targetGame)
+        }
         if (invResult?.optBoolean("loggedOut", false) == true || campResult?.optBoolean("loggedOut", false) == true) {
             handleLoginExpired()
             return@withLock

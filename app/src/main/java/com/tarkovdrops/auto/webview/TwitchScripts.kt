@@ -955,6 +955,48 @@ object TwitchScripts {
               return 'other';
             };
 
+            const rememberCampaign = (c) => {
+              if (!c || typeof c !== 'object' || !c.id) return;
+              const gSlug = (c.game && (c.game.slug || c.game.name)) || '';
+              const gName = (c.game && (c.game.displayName || c.game.name)) || '';
+              const cName = c.name || '';
+              const gKey = classifyGqlGame(gSlug, gName, cName);
+              const id = String(c.id);
+              const old = window.__tarkovGqlCampaigns.find(x => x.id === id);
+              if (gKey !== 'eft' && gKey !== 'arena' && !old) return;
+              const next = Object.assign({}, old || {}, { id });
+              if (gKey === 'eft' || gKey === 'arena') {
+                next.gameKey = gKey;
+                next.gameName = gName || (gKey === 'arena' ? 'Escape from Tarkov: Arena' : 'Escape from Tarkov');
+                next.game = { slug: gSlug, displayName: next.gameName };
+              }
+              if (cName) next.name = cName;
+              if (c.startAt) next.startAt = c.startAt;
+              if (c.endAt) next.endAt = c.endAt;
+              if (c.status) next.status = c.status;
+              if (c.allow && typeof c.allow === 'object') {
+                // Keep only public participant metadata, never viewer identifiers.
+                const allow = Object.assign({}, (old && old.allow) || {});
+                if (typeof c.allow.isEnabled === 'boolean') allow.isEnabled = c.allow.isEnabled;
+                if (Array.isArray(c.allow.channels)) {
+                  allow.channels = c.allow.channels.map(ch => ({ login: (ch && ch.login) || '', name: (ch && ch.name) || '' }));
+                }
+                if (typeof allow.isEnabled === 'boolean' || Array.isArray(allow.channels)) next.allow = allow;
+              }
+              if (Array.isArray(c.timeBasedDrops)) {
+                next.timeBasedDrops = c.timeBasedDrops.filter(d => d && typeof d === 'object').map(d => {
+                  const drop = { id: d.id || '', requiredMinutesWatched: Number(d.requiredMinutesWatched || 0), startAt: d.startAt || '', endAt: d.endAt || '' };
+                  if (d.self && typeof d.self === 'object') {
+                    drop.self = {};
+                    if (typeof d.self.currentMinutesWatched === 'number') drop.self.currentMinutesWatched = d.self.currentMinutesWatched;
+                    if (typeof d.self.isClaimed === 'boolean') drop.self.isClaimed = d.self.isClaimed;
+                  }
+                  return drop;
+                });
+              }
+              if (old) window.__tarkovGqlCampaigns[window.__tarkovGqlCampaigns.indexOf(old)] = next;
+              else window.__tarkovGqlCampaigns.push(next);
+            };
             const collectFromNode = (node, depth) => {
               if (!node || depth > 8) return;
               if (Array.isArray(node)) {
@@ -962,40 +1004,16 @@ object TwitchScripts {
                 return;
               }
               if (typeof node !== 'object') return;
-
               if (Array.isArray(node.dropCampaigns)) {
-                if (node.dropCampaigns.length > window.__tarkovGqlTotalCount) {
-                  window.__tarkovGqlTotalCount = node.dropCampaigns.length;
-                }
+                window.__tarkovGqlTotalCount = Math.max(window.__tarkovGqlTotalCount, node.dropCampaigns.length);
                 window.__tarkovGqlResponseSeen = true;
-                for (const c of node.dropCampaigns) {
-                  if (!c || typeof c !== 'object') continue;
-                  const gSlug = (c.game && (c.game.slug || c.game.name)) || '';
-                  const gName = (c.game && (c.game.displayName || c.game.name)) || '';
-                  const cName = c.name || '';
-                  const gKey = classifyGqlGame(gSlug, gName, cName);
-                  if (gKey === 'eft' || gKey === 'arena') {
-                    const id = String(c.id || (gKey + ':' + cName + ':' + (c.endAt || '')));
-                    const exists = window.__tarkovGqlCampaigns.some(x => x.id === id);
-                    if (!exists) {
-                      window.__tarkovGqlCampaigns.push({
-                        id,
-                        gameKey: gKey,
-                        gameName: gName || (gKey === 'arena' ? 'Escape from Tarkov: Arena' : 'Escape from Tarkov'),
-                        name: cName || 'Drops Campaign',
-                        startAt: c.startAt || '',
-                        endAt: c.endAt || '',
-                        status: c.status || ''
-                      });
-                    }
-                  }
-                }
+                node.dropCampaigns.forEach(rememberCampaign);
               }
-
+              if (node.dropCampaign && typeof node.dropCampaign === 'object') rememberCampaign(node.dropCampaign);
               const keys = Object.keys(node);
               for (let i = 0; i < keys.length; i++) {
                 const k = keys[i];
-                if (k === 'timeBasedDrops' || k === 'imageURL' || k === 'allow') continue;
+                if (k === 'timeBasedDrops' || k === 'imageURL' || k === 'allow' || k === 'self') continue;
                 const v = node[k];
                 if (v && typeof v === 'object') collectFromNode(v, depth + 1);
               }
@@ -1048,6 +1066,7 @@ object TwitchScripts {
             expandedJustNow: false,
             gqlReady: Boolean(window.__tarkovGqlResponseSeen),
             gqlCampaigns: [],
+            participantRules: [],
             endTimeTexts: [],
             totalCampaigns: Number(window.__tarkovGqlTotalCount || 0)
           };
@@ -1072,14 +1091,7 @@ object TwitchScripts {
               const endMs = c.endAt ? Date.parse(c.endAt) : NaN;
               const isExpired = statusUpper === 'EXPIRED' || (!isNaN(endMs) && endMs < nowMs - 60000);
               if (isExpired) continue;
-              out.gqlCampaigns.push({
-                gameKey: c.gameKey,
-                gameName: c.gameName || '',
-                name: c.name || '',
-                startAt: c.startAt || '',
-                endAt: c.endAt || '',
-                status: statusUpper || 'ACTIVE'
-              });
+              out.gqlCampaigns.push(Object.assign({}, c, { status: statusUpper || 'ACTIVE' }));
               if (c.endAt && out.endTimeTexts.indexOf(c.endAt) === -1) {
                 out.endTimeTexts.push(c.endAt);
               }
@@ -1174,6 +1186,75 @@ object TwitchScripts {
                 }
               }
             }
+
+            // Exact participation instruction blocks in the expanded official campaign cards.
+            // A route hint is not a campaign ID and is never used to mark a reward complete.
+            const participantHeadings = Array.from(main.querySelectorAll('h1,h2,h3,h4,h5,h6,p,span,strong')).filter(el =>
+              /^(드롭(?:스)?\s*획득\s*방법|how\s+to\s+(?:earn|get)(?:\s+the)?\s+drops?)$/i.test((el.innerText || '').trim())
+              && !Array.from(el.children || []).some(ch => (ch.innerText || '').trim() === (el.innerText || '').trim())
+            );
+            const usedInstructionRows = new Set();
+            const routeLink = (a) => {
+              try {
+                const u = new URL(a.getAttribute('href') || '', location.href);
+                if (u.protocol !== 'https:' || !['www.twitch.tv', 'twitch.tv', 'm.twitch.tv'].includes(u.hostname)) return null;
+                const parts = u.pathname.split('/').filter(Boolean);
+                if (parts.length === 3 && parts[0] === 'directory' && parts[1] === 'category') {
+                  const game = classifyGame(u.pathname, '');
+                  return matchesMode(game, targetMode) ? { game } : null;
+                }
+                if (parts.length !== 1 || !/^[a-z0-9_]{2,30}$/i.test(parts[0])) return null;
+                if (['directory','drops','settings','inventory','login','signup','search','videos','subscriptions','wallet','turbo','prime'].includes(parts[0].toLowerCase())) return null;
+                return { login: parts[0].toLowerCase() };
+              } catch (_) { return null; }
+            };
+            for (const heading of participantHeadings) {
+              let scope = heading.parentElement;
+              for (let d = 0; d < 5 && scope && scope !== main; d++, scope = scope.parentElement) {
+                if (participantHeadings.filter(h => scope.contains(h)).length !== 1) break;
+                const rows = Array.from(scope.querySelectorAll('li,p,div')).filter(el => {
+                  const t = (el.innerText || '').trim();
+                  return t.length < 500 && /참여\s*중인|participating\s+(?:live\s+)?(?:channels?|streams?)/i.test(t) && (el.querySelectorAll('a[href]').length > 0);
+                }).sort((a,b) => (a.innerText || '').length - (b.innerText || '').length);
+                const row = rows[0];
+                if (!row || usedInstructionRows.has(row)) continue;
+                const links = Array.from(row.querySelectorAll('a[href]')).map(routeLink).filter(Boolean);
+                const logins = Array.from(new Set(links.map(l => l.login).filter(Boolean)));
+                let games = new Set(links.map(l => l.game).filter(Boolean));
+                let ancestor = scope;
+                for (let j = 0; j < 7 && games.size === 0 && ancestor && ancestor !== main; j++, ancestor = ancestor.parentElement) {
+                  const catLinks = Array.from(ancestor.querySelectorAll('a[href*="/directory/category/"]'));
+                  const categoryPaths = catLinks.map(a => a.getAttribute('href') || '');
+                  const categoryGames = new Set(categoryPaths.map(h => classifyGame(h, '')).filter(g => g && g !== 'other'));
+                  if (categoryGames.size === 1 && categoryPaths.length === catLinks.filter(a => matchesMode(classifyGame(a.getAttribute('href') || '', ''), targetMode)).length) games = categoryGames;
+                  if (categoryGames.size > 1) break;
+                  if (games.size === 0) {
+                    const hs = Array.from(ancestor.querySelectorAll('h1,h2,h3,h4,h5,[role="heading"]'));
+                    const exact = hs.map(h => (h.innerText || '').trim()).filter(t => /^(Escape from Tarkov(?:: Arena)?|이스케이프 프롬 타르코프(?::? 아레나)?)$/i.test(t));
+                    const exactGames = new Set(exact.map(t => classifyGame('', t)));
+                    if (exactGames.size === 1) games = exactGames;
+                  }
+                }
+                if (games.size === 1) {
+                  const gameKey = Array.from(games)[0];
+                  if (matchesMode(gameKey, targetMode) && (logins.length || links.some(l => l.game === gameKey))) {
+                    out.participantRules.push({ gameKey, logins, unrestricted: logins.length === 0 && links.some(l => l.game === gameKey) });
+                    usedInstructionRows.add(row);
+                  }
+                }
+                break;
+              }
+            }
+
+            const priorRules = Array.isArray(window.__tarkovParticipantRules) ? window.__tarkovParticipantRules : [];
+            const ruleMap = new Map();
+            for (const r of priorRules.concat(out.participantRules)) {
+              if (!r || !matchesMode(r.gameKey, targetMode)) continue;
+              const key = r.gameKey + ':' + Boolean(r.unrestricted) + ':' + (r.logins || []).slice().sort().join(',');
+              ruleMap.set(key, r);
+            }
+            out.participantRules = Array.from(ruleMap.values());
+            window.__tarkovParticipantRules = out.participantRules;
 
             if (targetMode === 'eft') {
               out.active = out.eftActive;

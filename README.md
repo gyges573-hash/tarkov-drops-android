@@ -6,6 +6,9 @@
 - 최신 릴리스 페이지: https://github.com/gyges573-hash/tarkov-drops-android/releases/latest
 - `TarkovDropsAuto_v391.apk`를 다운로드해 설치하세요. *(Android 8.0 이상 지원 · 약 1.7 MB)*
 
+
+> **선택 설치 (시험판 v3.9.2):** 드롭스 참여 채널 동적 확인, 동시 캠페인 및 정보 일부 누락 처리 개선은 [v3.9.2 프리릴리스](https://github.com/gyges573-hash/tarkov-drops-android/releases/tag/v3.9.2)에서 시험할 수 있습니다. 기존 안정판/자동 업데이트 대상은 v3.9.1을 유지합니다. 자동 테스트 29개 통과 및 기존 서명 인증서 확인 완료. 실제 휴대폰·트위치 계정 진행/보상 수령 검증 전 시험판입니다.
+
 ## 주요 기능
 - **원버튼 자동 실행 (대기 / 시청 자동 전환)**:
   - 드롭스 미진행 중일 때는 방송·오버레이·WakeLock을 끄고 10분마다 공식 캠페인 시작 여부만 확인합니다.
