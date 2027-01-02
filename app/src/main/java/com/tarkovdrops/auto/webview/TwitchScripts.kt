@@ -1048,7 +1048,10 @@ object TwitchScripts {
               }
               if (Array.isArray(c.timeBasedDrops)) {
                 next.timeBasedDrops = c.timeBasedDrops.filter(d => d && typeof d === 'object').map(d => {
-                  const drop = { id: d.id || '', requiredMinutesWatched: Number(d.requiredMinutesWatched || 0), startAt: d.startAt || '', endAt: d.endAt || '' };
+                  const drop = { id: d.id || '', startAt: d.startAt || '', endAt: d.endAt || '' };
+                  for (const key of ['requiredMinutesWatched','requiredSubs','requiredSubscriptions','requiredSubscriptionCount']) {
+                    if (typeof d[key] === 'number' && Number.isFinite(d[key])) drop[key] = d[key];
+                  }
                   if (d.self && typeof d.self === 'object') {
                     drop.self = {};
                     if (typeof d.self.currentMinutesWatched === 'number') drop.self.currentMinutesWatched = d.self.currentMinutesWatched;
@@ -1125,9 +1128,12 @@ object TwitchScripts {
           };
           try {
             scroll(document.scrollingElement);
-            for (const el of document.querySelectorAll('.simplebar-content-wrapper, .simplebar-scroll-content, [data-a-target="root-scroller"], .scrollable-area, main')) scroll(el);
-            for (const el of document.querySelectorAll('div, section')) {
-              if (el.clientHeight < 200 || el.scrollHeight <= el.clientHeight + 80) continue;
+            const main=document.querySelector('main');
+            const hasCampaignList=el=>main && (el===main || el.contains(main) || (main.contains(el) &&
+              el.querySelector('button[aria-expanded], [role="button"][aria-expanded], [data-campaign-id], [data-test-selector*="DropsCampaign"]')));
+            for (const el of document.querySelectorAll('.simplebar-content-wrapper, .simplebar-scroll-content, [data-a-target="root-scroller"], .scrollable-area, main')) if(hasCampaignList(el))scroll(el);
+            if(main)for (const el of main.querySelectorAll('div, section')) {
+              if (el.clientHeight < 200 || el.scrollHeight <= el.clientHeight + 80 || !hasCampaignList(el)) continue;
               const oy = window.getComputedStyle ? window.getComputedStyle(el).overflowY : '';
               if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') scroll(el);
             }
@@ -1161,6 +1167,15 @@ object TwitchScripts {
             gqlCampaigns: [],
             participantRules: [],
             participantScopeUnresolved: false,
+            participantHeadingCount: 0,
+            targetCollapsedCount: 0,
+            expandedButtonCount: 0,
+            gqlWatchableCount: 0,
+            gqlUnknownCount: 0,
+            gqlNonWatchableCount: 0,
+            domWatchableCount: 0,
+            domNonWatchCount: 0,
+            scanError: false,
             endTimeTexts: [],
             totalCampaigns: Number(window.__tarkovGqlTotalCount || 0)
           };
@@ -1179,6 +1194,8 @@ object TwitchScripts {
             // 1) Read passively captured GQL ViewerDropsDashboard campaigns first (instant, no scroll needed!)
             const gqlList = Array.isArray(window.__tarkovGqlCampaigns) ? window.__tarkovGqlCampaigns : [];
             const nowMs = Date.now();
+            const gqlCompletedIds = new Set();
+            const positiveSubs = d => ['requiredSubs','requiredSubscriptions','requiredSubscriptionCount'].some(k=>Number(d[k] || 0)>0);
             for (const c of gqlList) {
               if (!c || !matchesMode(c.gameKey, targetMode)) continue;
               const statusUpper = String(c.status || '').toUpperCase();
@@ -1186,12 +1203,18 @@ object TwitchScripts {
               const isExpired = statusUpper === 'EXPIRED' || (!isNaN(endMs) && endMs < nowMs - 60000);
               if (isExpired) continue;
               out.gqlCampaigns.push(Object.assign({}, c, { status: statusUpper || 'ACTIVE' }));
-              if (c.endAt && out.endTimeTexts.indexOf(c.endAt) === -1) {
-                out.endTimeTexts.push(c.endAt);
-              }
-              const explicitlyNotWatchable = Array.isArray(c.timeBasedDrops) &&
-                !c.timeBasedDrops.some(d => Number(d.requiredMinutesWatched || 0) > 0);
-              if (statusUpper !== 'UPCOMING' && !explicitlyNotWatchable) {
+              const drops = Array.isArray(c.timeBasedDrops) ? c.timeBasedDrops : null;
+              const watchDrops = (drops || []).filter(d => d && Number(d.requiredMinutesWatched || 0)>0 && !positiveSubs(d));
+              const unknownDetails = !drops || drops.some(d=>!d || (!positiveSubs(d) && (typeof d.requiredMinutesWatched !== 'number' || !Number.isFinite(d.requiredMinutesWatched) || d.requiredMinutesWatched<0)));
+              const hasWatchEvidence = watchDrops.length > 0;
+              const allWatchDone = !unknownDetails && hasWatchEvidence && watchDrops.every(d=>d.self &&
+                (d.self.isClaimed===true || Number(d.self.currentMinutesWatched ?? -1)>=Number(d.requiredMinutesWatched)));
+              if(allWatchDone) gqlCompletedIds.add(String(c.id));
+              if (hasWatchEvidence && !allWatchDone && c.endAt && out.endTimeTexts.indexOf(c.endAt) === -1) out.endTimeTexts.push(c.endAt);
+              if (hasWatchEvidence) out.gqlWatchableCount++;
+              else if (unknownDetails) out.gqlUnknownCount++;
+              else out.gqlNonWatchableCount++;
+              if (statusUpper !== 'UPCOMING' && hasWatchEvidence && !allWatchDone) {
                 if (c.gameKey === 'arena') {
                   out.arenaActive = true;
                   const title = (c.name || 'Escape from Tarkov: Arena').slice(0, 110);
@@ -1222,80 +1245,49 @@ object TwitchScripts {
               }
             };
 
-            const inspectText = (href, txt) => {
-              const g = classifyGame(href, txt);
-              if (g === 'arena' && !out.arenaActive) {
-                out.arenaActive = true;
-                out.arenaTitle = (txt || 'Escape from Tarkov: Arena').slice(0, 110);
-              } else if (g === 'eft' && !out.eftActive) {
-                out.eftActive = true;
-                out.eftTitle = (txt || 'Escape from Tarkov').slice(0, 110);
-              }
-              return g;
+            // Only explicit game labels in a card header/category link qualify. A title or
+            // mere mention of Tarkov (e.g. a subscription reward) is not watch evidence.
+            const fullGameFromHeader = text => {
+              const t = (text || '').replace(/\s+/g,' ').trim();
+              if (!/Escape\s+from\s+Tarkov|이스케이프\s*프롬\s*타르코프/i.test(t)) return '';
+              return classifyGame('',t);
             };
-
-            const expandedButtons = new Set();
-            const inspectContainerForAccordionAndDates = (el) => {
-              // Do not scroll back to the first matching card on each scan.
-              // The service advances the page viewport to discover later cards.
-              let cur = el;
-              for (let k = 0; k < 6 && cur && cur !== main; k++) {
-                const t = cur.innerText || '';
-                if (t.length > 14000) break;
-                collectDates(t);
-                if (expandMatching) {
-                  const collapsedBtn = (cur.getAttribute && cur.getAttribute('aria-expanded') === 'false')
-                    ? cur
-                    : (cur.querySelector ? cur.querySelector('button[aria-expanded="false"]') : null);
-                  if (collapsedBtn && !expandedButtons.has(collapsedBtn)) {
-                    expandedButtons.add(collapsedBtn);
-                    try {
-                      collapsedBtn.click();
-                      out.expandedJustNow = true;
-                    } catch (e) {}
-                  }
-                }
-                cur = cur.parentElement;
+            const cardHeaderButtons = el => Array.from(el.querySelectorAll('button[aria-expanded],[role="button"][aria-expanded]')).filter(b => {
+              for(let p=b.parentElement;p&&p!==el;p=p.parentElement) if(p.getAttribute && p.getAttribute('role')==='region') return false;
+              return el.getAttribute('role')!=='region';
+            });
+            const fullTargetCard = button => {
+              const g=fullGameFromHeader(button.innerText || '');
+              if(g) return matchesMode(g,targetMode);
+              for(let p=button.parentElement,d=0;p&&p!==main&&d<5;p=p.parentElement,d++) {
+                if(cardHeaderButtons(p).length!==1) break;
+                const cats=new Set(Array.from(p.querySelectorAll('a[href*="/directory/category/"]')).map(a=>classifyGame(a.getAttribute('href')||'','')));
+                if(cats.size===1) return matchesMode(Array.from(cats)[0],targetMode);
               }
+              return false;
             };
-
-            for (const el of accordions) {
-              const href = el.getAttribute ? (el.getAttribute('href') || '') : '';
-              const rawTxt = el.innerText || '';
-              const txt = rawTxt.replace(/\s+/g, ' ').trim();
-              if (!href && !txt) continue;
-              const g = inspectText(href, txt);
-              if (matchesMode(g, targetMode)) {
-                inspectContainerForAccordionAndDates(el);
+            const attempted = window.__tarkovExpandedCardButtons || (window.__tarkovExpandedCardButtons=new WeakSet());
+            for (const button of main.querySelectorAll('button[aria-expanded],[role="button"][aria-expanded]')) {
+              if(button.getAttribute('aria-expanded')!=='false'||!fullTargetCard(button)) continue;
+              out.targetCollapsedCount++;
+              if(expandMatching && !attempted.has(button) && out.expandedButtonCount<12) {
+                attempted.add(button);
+                try {button.click();out.expandedButtonCount++;out.expandedJustNow=true;} catch (_) {}
               }
             }
-
-            if (expandMatching || (!out.eftActive && !out.arenaActive) || out.endTimeTexts.length === 0) {
-              const candidates = Array.from(main.querySelectorAll('h3, h4, h5, p, a, button, span'));
-              for (const el of candidates) {
-                const href = el.getAttribute ? (el.getAttribute('href') || '') : '';
-                const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
-                if (href.includes('escape-from-tarkov') || (txt.length >= 4 && txt.length <= 180)) {
-                  const g = inspectText(href, txt);
-                  if (matchesMode(g, targetMode)) {
-                    inspectContainerForAccordionAndDates(el);
-                  }
-                }
-              }
-            }
-
-            // Exact participation instruction blocks in the expanded official campaign cards.
-            // A route hint is not a campaign ID and is never used to mark a reward complete.
-            const participantHeadings = Array.from(main.querySelectorAll('h1,h2,h3,h4,h5,h6,p,span,strong')).filter(el =>
-              /^(드롭(?:스)?\s*획득\s*방법|how\s+to\s+(?:earn|get)(?:\s+the)?\s+drops?)$/i.test((el.innerText || '').trim())
-              && !Array.from(el.children || []).some(ch => (ch.innerText || '').trim() === (el.innerText || '').trim())
+            // An exact instruction heading may be rendered as a plain DIV/ARIA heading, not just H3.
+            const participantHeadings = Array.from(main.querySelectorAll('h1,h2,h3,h4,h5,h6,p,span,strong,div,[role="heading"]')).filter(el =>
+              /^(드롭(?:스)?\s*(?:획득|받는)\s*방법|how\s+to\s+(?:earn|get)(?:\s+the)?\s+drops?)\s*[:：]?$/i.test((el.innerText || '').replace(/\s+/g,' ').trim())
+              && !Array.from(el.children || []).some(ch => (ch.innerText || '').replace(/\s+/g,' ').trim() === (el.innerText || '').replace(/\s+/g,' ').trim())
             );
+            out.participantHeadingCount=participantHeadings.length;
+            // Keep title/date discovery local to the same card as its proven watch instruction.
             const usedInstructionRows = new Set();
-            const accordionCount = el => el.querySelectorAll('button[aria-expanded]').length;
+            const accordionCount = el => cardHeaderButtons(el).length;
             // A region is often only the body of an ARIA accordion. Its adjacent
             // header is part of the same card; a wrapper holding two headers is not.
             const collapsedOnly = el => accordionCount(el) === 1 &&
-              Array.from(el.querySelectorAll('button[aria-expanded]'))[0].getAttribute('aria-expanded') !== 'true';
+              cardHeaderButtons(el)[0].getAttribute('aria-expanded') !== 'true';
             const cardBoundary = el => (el.tagName === 'SECTION' && el.getAttribute('role') !== 'region') ||
               (accordionCount(el) === 1 && !collapsedOnly(el)) ||
               Boolean(el.getAttribute('data-campaign-id'));
@@ -1314,12 +1306,12 @@ object TwitchScripts {
                 const login = parts[0].toLowerCase();
                 if (['directory','drops','settings','inventory','login','signup','search','videos','subscriptions','wallet','turbo','prime'].includes(login)) return null;
                 // A hidden link, generic "and others", category label, or unlabeled link is not an explicitly shown streamer.
-                const label = (a.innerText || '').trim().replace(/^@/, '').replace(/\s+(?:외\s*(?:대상|[0-9]+명)|and\s+others)$/i, '').trim().toLowerCase();
-                const generic = !label || /^(?:외\s*(?:대상|\d+명)|and\s+others|other\s+(?:channels?|streams?)|참여\s*중인.*|participating\s+.*)$/i.test(label);
+                const label = (a.innerText || '').trim().replace(/^@/, '').replace(/\s+(?:외\s*(?:대상|[0-9]+명)|and\s+(?:others|more))$/i, '').trim().toLowerCase();
+                const generic = !label || /^(?:외\s*(?:대상|\d+명)|and\s+(?:others|more)|more|더보기|other\s+(?:channels?|streams?)|참여\s*중인.*|participating\s+.*)$/i.test(label);
                 // A distinct display name written in another alphabet is valid only on a visible
                 // Twitch channel anchor; generic/hidden links and unexplained ASCII mismatches cannot authorize a route.
                 const localized = label.length <= 30 && !/\s/.test(label) && /[^\x00-\x7f]/.test(label) &&
-                  !/외\s*(?:대상|\d+명)|and\s+others|참여\s*중인|participating|타르코프|tarkov|^(?:여기|클릭|방송|채널|더보기|기타|자세히|보기|생방송)$/i.test(label);
+                  !/외\s*(?:대상|\d+명)|and\s+(?:others|more)|더보기|참여\s*중인|participating|타르코프|tarkov|^(?:여기|클릭|방송|채널|더보기|기타|자세히|보기|생방송)$/i.test(label);
                 if (generic || (label !== login && !localized)) return { unverifiedLogin: true };
                 return { login };
               } catch (_) { return null; }
@@ -1327,6 +1319,7 @@ object TwitchScripts {
             const headingIds = window.__tarkovParticipantHeadingIds || (window.__tarkovParticipantHeadingIds = new WeakMap());
             const seenHeadings = new Set();
             const unresolvedScopes = window.__tarkovUnresolvedParticipantScopes || (window.__tarkovUnresolvedParticipantScopes = new Set());
+            const nonWatchScopes = window.__tarkovNonWatchParticipantScopes || (window.__tarkovNonWatchParticipantScopes = new Set());
             const headingKey = h => {
               if (!headingIds.has(h)) {
                 window.__tarkovParticipantHeadingCounter = (window.__tarkovParticipantHeadingCounter || 0) + 1;
@@ -1338,6 +1331,7 @@ object TwitchScripts {
               const scopeKey = headingKey(heading);
               seenHeadings.add(scopeKey);
               unresolvedScopes.delete(scopeKey);
+              nonWatchScopes.delete(scopeKey);
               let scope = heading.parentElement;
               for (let d = 0; d < 8 && scope && scope !== main; d++, scope = scope.parentElement) {
                 if (participantHeadings.filter(h => scope.contains(h)).length !== 1 || accordionCount(scope) > 1 || collapsedOnly(scope)) break;
@@ -1347,10 +1341,22 @@ object TwitchScripts {
                 const watchable = /(?:[0-9]+\s*(?:시간|분|hours?|minutes?|hrs?|mins?))[\s\S]{0,100}(?:시청|watch)|(?:시청|watch)[\s\S]{0,100}[0-9]+\s*(?:시간|분|hours?|minutes?|hrs?|mins?)/i.test(instruction);
                 const notActive = /(?:만료됨|종료됨|예정된 캠페인|모든 보상 수령 완료|expired|campaign ended|upcoming campaign|all rewards claimed)/i.test(instruction);
                 const scopeGames = categorySet(scope);
-                if (notActive || scopeGames.has('other') || scopeGames.size > 1) break;
-                // A real watch instruction is required. A separate paid reward in the same card
-                // must not suppress the watch-based rewards.
-                if (!watchable) { if (cardBoundary(scope)) break; continue; }
+                if (scopeGames.has('other') || scopeGames.size > 1) break;
+                const scopedHeaderGames = new Set(Array.from(scope.querySelectorAll('h1,h2,h3,h4,h5,[role="heading"],button[aria-expanded],[role="button"][aria-expanded]')).map(h=>fullGameFromHeader(h.innerText || '')).filter(Boolean));
+                const scopedGames = new Set([...scopeGames,...scopedHeaderGames]);
+                const targetScope = scopedGames.size===1 && matchesMode(Array.from(scopedGames)[0],targetMode);
+                // Explicit paid-only/ended/claimed evidence is a *resolved* non-watch card, not an active route.
+                const paidOnly = /(?:gift|buy|purchase)\s+(?:\d+\s+)?(?:subscriptions?|subs?)|\b\d+\s+(?:subscriptions?|subs?)\b|구독(?:권)?[\s\S]{0,25}(?:선물|구매|결제)|\d+\s*(?:개(?:의)?)?\s*구독/i.test(instruction);
+                if (notActive || !watchable) {
+                  if (cardBoundary(scope)) {
+                    if (targetScope) {
+                      if(notActive || paidOnly) nonWatchScopes.add(scopeKey);
+                      else unresolvedScopes.add(scopeKey);
+                    }
+                    break;
+                  }
+                  continue;
+                }
                 const rows = Array.from(scope.querySelectorAll('li,p,div')).filter(el => {
                   const t = (el.innerText || '').trim();
                   return t.length < 700 && /참여\s*중인|participating\s+(?:live\s+)?(?:channels?|streams?)/i.test(t) && el.querySelectorAll('a[href]').length > 0;
@@ -1383,9 +1389,8 @@ object TwitchScripts {
                   if (!campaignId && new Set(cardIds).size === 1) campaignId = cardIds[0];
                   if (games.size === 0) {
                     if (categoryGames.size === 1) games = categoryGames;
-                    const hs = Array.from(ancestor.querySelectorAll('h1,h2,h3,h4,h5,[role="heading"],button[aria-expanded]'));
-                    const exact = hs.map(h => (h.innerText || '').trim()).filter(t => /^(Escape from Tarkov(?:: Arena)?|이스케이프 프롬 타르코프(?::? 아레나)?)$/i.test(t));
-                    const exactGames = new Set(exact.map(t => classifyGame('', t)));
+                    const hs = Array.from(ancestor.querySelectorAll('h1,h2,h3,h4,h5,[role="heading"],button[aria-expanded],[role="button"][aria-expanded]'));
+                    const exactGames = new Set(hs.map(h => fullGameFromHeader(h.innerText || '')).filter(Boolean));
                     if (exactGames.size > 1) { outside = true; break; }
                     if (games.size === 0 && exactGames.size === 1) games = exactGames;
                   }
@@ -1401,7 +1406,7 @@ object TwitchScripts {
                 }
                 const gameKey = Array.from(games)[0];
                 // Any explicit named anchor makes this a named-only row; category/others never broaden it.
-                const unrestricted = logins.length === 0 && !links.some(l => l.unverifiedLogin) && links.some(l => l.game === gameKey) && !/외\s*(?:대상|\d+명)|and\s+others/i.test(rowText);
+                const unrestricted = logins.length === 0 && !links.some(l => l.unverifiedLogin) && links.some(l => l.game === gameKey) && !/외\s*(?:대상|\d+명)|and\s+(?:others|more)|더보기/i.test(rowText);
                 if (!matchesMode(gameKey,targetMode)) break;
                 if (!logins.length && !unrestricted) {
                   // A visible target instruction that cannot be safely classified is not proof
@@ -1410,6 +1415,8 @@ object TwitchScripts {
                   break;
                 }
                 out.participantRules.push({ gameKey, logins, unrestricted, campaignId, scopeKey, watchable: true, active: true });
+                out.domWatchableCount++;
+                if(!campaignId || !gqlCompletedIds.has(campaignId)) collectDates(instruction);
                 exactRows.forEach(el => usedInstructionRows.add(el));
                 unresolvedScopes.delete(scopeKey);
                 break;
@@ -1425,7 +1432,13 @@ object TwitchScripts {
             }
             out.participantRules = Array.from(ruleMap.values());
             window.__tarkovParticipantRules = out.participantRules;
-            out.participantScopeUnresolved = unresolvedScopes.size > 0;
+            out.domNonWatchCount = nonWatchScopes.size;
+            out.participantScopeUnresolved = unresolvedScopes.size > 0 || out.targetCollapsedCount > 0;
+            for (const rule of out.participantRules) {
+              if(rule.campaignId && gqlCompletedIds.has(rule.campaignId))continue;
+              if (rule.gameKey === 'eft') { out.eftActive=true; if(!out.eftTitle)out.eftTitle='Escape from Tarkov'; }
+              if (rule.gameKey === 'arena') { out.arenaActive=true; if(!out.arenaTitle)out.arenaTitle='Escape from Tarkov: Arena'; }
+            }
 
             if (targetMode === 'eft') {
               out.active = out.eftActive;
@@ -1434,7 +1447,7 @@ object TwitchScripts {
             } else {
               out.active = out.eftActive || out.arenaActive;
             }
-          } catch (e) {}
+          } catch (e) { out.scanError = true; }
 
           return JSON.stringify(out);
         })();

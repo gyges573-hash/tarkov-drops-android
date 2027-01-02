@@ -82,7 +82,7 @@ class CampaignRoutingTest {
 
     @Test fun subOnlyAndNoEvidenceDoNotRoute() {
         val unknown = campaign("u", ChannelAccess.UNKNOWN)
-        val sub = campaign("s", ChannelAccess.RESTRICTED, listOf("notwatchable")).copy(hasWatchableDrops=false)
+        val sub = campaign("s", ChannelAccess.RESTRICTED, listOf("notwatchable")).copy(hasWatchableDrops=false,watchableDropCount=0)
         assertTrue(CampaignRouting.preferredChannels(listOf(unknown, sub), TargetGame.BOTH, now, "eft").isEmpty())
         assertTrue(CampaignRouting.needsPage(listOf(unknown), TargetGame.BOTH, now))
     }
@@ -126,7 +126,7 @@ class CampaignRoutingTest {
 
     @Test fun completedOrNonWatchableKnownParticipantListsAreNotReintroduced() {
         val done = campaign("done", ChannelAccess.RESTRICTED, listOf("finished"), progress=WatchProgress.COMPLETE)
-        val sub = campaign("sub", ChannelAccess.RESTRICTED, listOf("subscriber")).copy(hasWatchableDrops=false)
+        val sub = campaign("sub", ChannelAccess.RESTRICTED, listOf("subscriber")).copy(hasWatchableDrops=false,watchableDropCount=0)
         val rules = listOf(row("finished",id="done"),
             row("subscriber",id="sub"), row("newhost"),
             row("othergame",game="arena"))
@@ -147,7 +147,7 @@ class CampaignRoutingTest {
         assertTrue(scope.named("futurehost")); assertFalse(scope.confirmedNamed("futurehost")); assertFalse(scope.named("oldhost"))
     }
     @Test fun missingScopePaidInactiveAndConflictingSameIdNeverBecomeCandidates() {
-        val named=campaign("n",ChannelAccess.RESTRICTED,listOf("a1","b2"));val paid=campaign("p",ChannelAccess.RESTRICTED,listOf("paidhost")).copy(hasWatchableDrops=false)
+        val named=campaign("n",ChannelAccess.RESTRICTED,listOf("a1","b2"));val paid=campaign("p",ChannelAccess.RESTRICTED,listOf("paidhost")).copy(hasWatchableDrops=false,watchableDropCount=0)
         val rows=listOf(row("a1",id="n",key="one"),row("b2",id="n",key="two"), row("paidhost",id="p"),
             ParticipantRule("eft",listOf("unscoped"),false),row("inactive").copy(active=false))
         assertTrue(CampaignRouting.preferredChannels(listOf(named,paid),TargetGame.EFT_ONLY,now,"eft",rules=rows).isEmpty())
@@ -303,6 +303,102 @@ class CampaignRoutingTest {
         assertTrue(CampaignRouting.playbackScope(settled,TargetGame.EFT_ONLY,now,"eft",rows,true).allowsGeneralFallback(false))
         assertTrue(CampaignRouting.blocksCompletion(listOf(named,open),TargetGame.EFT_ONLY,now,1,true,rows+row("newhost"),setOf("named")))
         assertTrue(CampaignRouting.blocksCompletion(listOf(named,open),TargetGame.EFT_ONLY,now,1,true,rows+row("hosta",id="new",key="new-row"),setOf("named")))
+    }
+
+    @Test fun missingGqlDropsDoNotMarkSubscriptionActiveButScopedWatchRuleCanRecover() {
+        val missing=campaign("sub",ChannelAccess.UNKNOWN).copy(hasWatchableDrops=false,watchableDropCount=null)
+        val paid=campaign("paid",ChannelAccess.RESTRICTED,listOf("paidhost")).copy(hasWatchableDrops=false,watchableDropCount=0)
+        val named=campaign("extra",ChannelAccess.UNKNOWN).copy(hasWatchableDrops=false,watchableDropCount=null)
+        assertTrue(CampaignRouting.active(listOf(missing,paid,named),TargetGame.EFT_ONLY,now).isEmpty())
+        val rows=listOf(row("visiblehost",id="extra"),row("paidhost",id="paid"))
+        val scope=CampaignRouting.playbackScope(listOf(missing,paid,named),TargetGame.EFT_ONLY,now,"eft",rows,false)
+        assertEquals(setOf("visiblehost"),scope.namedLogins)
+        assertTrue(scope.namedPending);assertFalse(scope.confirmedNamed("visiblehost"));assertFalse(scope.allowsGeneralFallback(true))
+    }
+    @Test fun incompleteNamedScopeNeverAuthorizesGeneralOrUnlistedAcl() {
+        val general=campaign("general",ChannelAccess.ALL)
+        val unseen=campaign("extra",ChannelAccess.RESTRICTED,listOf("unlistedhost")).copy(hasWatchableDrops=false,watchableDropCount=null)
+        val rows=listOf(row(id="general"))
+        val scope=CampaignRouting.playbackScope(listOf(general,unseen),TargetGame.EFT_ONLY,now,"eft",rows,true)
+        assertTrue(scope.namedPending);assertFalse(scope.named("unlistedhost"));assertFalse(scope.allowsGeneralFallback(true))
+    }
+
+    @Test fun scopedPositiveRowsAndResolvedPaidOnlyCanCompleteWithoutInventoryOrTitle() {
+        assertTrue(CampaignRouting.scanCanComplete(true,true,false,false,false,2,0))
+        assertTrue(CampaignRouting.scanCanComplete(true,true,false,false,false,0,1))
+        assertFalse(CampaignRouting.scanCanComplete(true,true,false,false,false,0,0))
+        assertFalse(CampaignRouting.scanCanComplete(true,true,false,true,false,0,0))
+        assertFalse(CampaignRouting.scanCanComplete(true,true,false,true,false,2,0))
+        assertFalse(CampaignRouting.scanCanComplete(false,true,false,false,false,2,0))
+        assertFalse(CampaignRouting.scanCanComplete(true,true,false,false,true,2,0))
+        assertTrue(CampaignRouting.settledScanStep(0,false,true,false,1))
+    }
+    @Test fun unknownSubRewardAlongsideScopedGeneralAndNamedDoesNotBlockRealNamedRoute() {
+        val sub=campaign("sub",ChannelAccess.UNKNOWN).copy(name="Winter 26/27 Sub Reward",hasWatchableDrops=false,watchableDropCount=null)
+        val daily=campaign("daily",ChannelAccess.ALL)
+        val named=campaign("extra",ChannelAccess.UNKNOWN).copy(hasWatchableDrops=false,watchableDropCount=null)
+        val rows=listOf(row(id="daily"),row("visibleone","visibletwo",id="extra"))
+        assertEquals(listOf("daily"),CampaignRouting.active(listOf(sub,daily,named),TargetGame.EFT_ONLY,now).map { it.id })
+        val scope=CampaignRouting.playbackScope(listOf(sub,daily,named),TargetGame.EFT_ONLY,now,"eft",rows,true)
+        assertEquals(setOf("visibleone","visibletwo"),scope.namedLogins)
+        assertTrue(scope.namedPending);assertFalse(scope.allowsGeneralFallback(true));assertFalse(scope.named("unlisted"))
+    }
+
+    @Test fun incompleteStartupRetriesInsteadOfReportingNoDrops() {
+        assertTrue(CampaignRouting.needsStartupRetry(false,false,true,false,false))
+        assertTrue(CampaignRouting.needsStartupRetry(false,false,false,false,true))
+        assertTrue(CampaignRouting.needsStartupRetry(false,true,false,true,false))
+        assertFalse(CampaignRouting.needsStartupRetry(false,true,true,false,false)) // confirmed paid-only complete
+        assertFalse(CampaignRouting.needsStartupRetry(true,false,true,true,true)) // real positive evidence
+        assertFalse(CampaignRouting.needsStartupRetry(false,false,false,false,false)) // no target evidence
+        val done=campaign("done",ChannelAccess.RESTRICTED,listOf("oldhost","hidden"),progress=WatchProgress.COMPLETE)
+        assertTrue(CampaignRouting.pendingPageGames(listOf(done),TargetGame.EFT_ONLY,now,listOf(row("oldhost")),emptySet()).isEmpty())
+    }
+
+    @Test fun partialPaidOnlyTargetCatalogCannotProveInactiveButCompleteCan() {
+        val paid=campaign("paid",ChannelAccess.ALL).copy(hasWatchableDrops=false,watchableDropCount=0)
+        val foreign=paid.copy(gameKey="arena")
+        assertTrue(CampaignRouting.hasActiveTargetCatalog(listOf(paid),TargetGame.EFT_ONLY,now))
+        assertFalse(CampaignRouting.hasActiveTargetCatalog(listOf(foreign),TargetGame.EFT_ONLY,now))
+        assertTrue(CampaignRouting.needsStartupRetry(false,false,true,false,false))
+        assertFalse(CampaignRouting.needsStartupRetry(false,true,true,false,false))
+        assertTrue(CampaignRouting.needsStartupRetry(false,false,false,false,true)) // failed page with no direct target
+        assertFalse(CampaignRouting.needsStartupRetry(false,false,false,false,false)) // complete traversal no target
+    }
+    @Test fun unboundGeneralRowDoesNotInheritCompletedSameGameInventoryId() {
+        val old=campaign("old",ChannelAccess.ALL)
+        val done=setOf("old")
+        assertTrue(CampaignRouting.pendingPageGames(listOf(old),TargetGame.EFT_ONLY,now,listOf(row(id="old")),done).isEmpty())
+        // The anonymous row might be a brand-new same-game campaign absent from direct GQL.
+        // No safe exact identity can be inferred solely from one row and one complete ID.
+        assertEquals(setOf("eft"),CampaignRouting.pendingPageGames(listOf(old),TargetGame.EFT_ONLY,now,listOf(row(key="unbound-new")),done))
+        assertEquals(setOf("eft"),CampaignRouting.pendingPageGames(listOf(old),TargetGame.EFT_ONLY,now,listOf(row(id="new")),done))
+    }
+    @Test fun quickRetryResetsOnlyAfterConfirmedCompletePage() {
+        assertTrue(CampaignRouting.quickRetryUsedAfterPage(true,false))
+        assertFalse(CampaignRouting.quickRetryUsedAfterPage(true,true))
+        assertFalse(CampaignRouting.quickRetryUsedAfterPage(false,false)) // new failure has one quick attempt again
+    }
+
+    @Test fun sameDayFastSkipRequiresExactCompletedIdsAndNoNewUnboundRow() {
+        val old=campaign("old",ChannelAccess.ALL)
+        val current=setOf("old"); val saved=setOf("old")
+        assertTrue(CampaignRouting.canSkipColdInventory(current,saved,listOf(old),TargetGame.EFT_ONLY,now,listOf(row(id="old")),true))
+        assertFalse(CampaignRouting.canSkipColdInventory(current,saved,listOf(old),TargetGame.EFT_ONLY,now,listOf(row(key="new-unbound")),true))
+        assertFalse(CampaignRouting.canSkipColdInventory(current,saved,listOf(old),TargetGame.EFT_ONLY,now,listOf(row(id="new")),true))
+        assertFalse(CampaignRouting.canSkipColdInventory(current,saved,listOf(old),TargetGame.EFT_ONLY,now,listOf(row(id="old")),false))
+        assertFalse(CampaignRouting.canSkipColdInventory(setOf("old","new"),saved,listOf(old),TargetGame.EFT_ONLY,now,emptyList(),true))
+    }
+    @Test fun coldInventoryEvidenceNeverTreatsPartialAsNoPending() {
+        val unknown=CampaignRouting.ColdInventoryEvidence.UNKNOWN
+        val pending=CampaignRouting.ColdInventoryEvidence.PENDING
+        val done=CampaignRouting.ColdInventoryEvidence.NO_PENDING
+        assertEquals(unknown,CampaignRouting.coldInventoryEvidence(null))
+        assertEquals(unknown,CampaignRouting.coldInventoryEvidence(JSONObject("""{"pageLoaded":true,"targetFound":false,"inProgressDropCount":0}""")))
+        assertEquals(unknown,CampaignRouting.coldInventoryEvidence(JSONObject("""{"pageLoaded":false,"targetFound":true,"inProgressDropCount":0}""")))
+        assertEquals(unknown,CampaignRouting.coldInventoryEvidence(JSONObject("""{"pageLoaded":true,"targetFound":true}""")))
+        assertEquals(pending,CampaignRouting.coldInventoryEvidence(JSONObject("""{"pageLoaded":false,"targetFound":true,"inProgressDropCount":2}""")))
+        assertEquals(done,CampaignRouting.coldInventoryEvidence(JSONObject("""{"pageLoaded":true,"targetFound":true,"inProgressDropCount":0}""")))
     }
 
 }

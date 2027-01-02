@@ -810,6 +810,7 @@ class MainActivity : AppCompatActivity() {
                         val gTag = if (c.gameKey == "arena") "[아레나]" else "[본편]"
                         val statusTag = when {
                             c.status == "UPCOMING" -> " (예정)"
+                            !c.hasWatchableDrops && c.watchableDropCount == null -> " (시청 조건 확인 중)"
                             !c.hasWatchableDrops -> " (구독/이벤트)"
                             else -> ""
                         }
@@ -915,6 +916,7 @@ class MainActivity : AppCompatActivity() {
                                     val c = TwitchGqlClient.parsePageCampaigns(org.json.JSONArray().put(obj), targetGame, System.currentTimeMillis()).firstOrNull()
                                     val statusTag = when {
                                         status.equals("UPCOMING", ignoreCase = true) -> " (예정)"
+                                        c?.hasWatchableDrops == false && c.watchableDropCount == null -> " (시청 조건 확인 중)"
                                         c?.hasWatchableDrops == false -> " (구독/이벤트)"
                                         else -> ""
                                     }

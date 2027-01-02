@@ -486,20 +486,20 @@ object TwitchGqlClient {
 
         val dropsArr = c.optJSONArray("timeBasedDrops")
         val dropCount = dropsArr?.length() ?: 0
-        var hasWatchable = true
+        fun positiveSubs(d: JSONObject) = listOf("requiredSubs", "requiredSubscriptions", "requiredSubscriptionCount")
+            .any { d.optInt(it, 0) > 0 }
+        val details = dropsArr?.let { arr -> (0 until arr.length()).map { arr.optJSONObject(it) } }
+        val watchDrops = details.orEmpty().mapNotNull { it }.filter { it.optInt("requiredMinutesWatched", 0) > 0 && !positiveSubs(it) }
+        val unknownDetail = details == null || details.any { d -> d == null || (!positiveSubs(d) &&
+            (!d.has("requiredMinutesWatched") || d.isNull("requiredMinutesWatched") || d.optInt("requiredMinutesWatched", -1) < 0)) }
+        val hasWatchable = watchDrops.isNotEmpty()
         if (dropsArr != null) {
-            var anyWatchMinutes = false
-            for (k in 0 until dropsArr.length()) {
-                val d = dropsArr.optJSONObject(k) ?: continue
-                if (d.optInt("requiredMinutesWatched", 0) > 0) {
-                    anyWatchMinutes = true
-                }
+            for (d in watchDrops) {
                 val dStart = CampaignScheduleParser.parseIsoTimestampMs(d.optString("startAt", ""))
                 val dEnd = CampaignScheduleParser.parseIsoTimestampMs(d.optString("endAt", ""))
                 if (dStart != null && (startMs == null || dStart < startMs)) startMs = dStart
                 if (dEnd != null && (endMs == null || dEnd > endMs)) endMs = dEnd
             }
-            hasWatchable = anyWatchMinutes
         }
 
         if (status == "EXPIRED") return null
@@ -507,11 +507,7 @@ object TwitchGqlClient {
 
         val id = c.optString("id", "").ifBlank { "$gKey:$cName:${endMs ?: 0L}" }
         val (access, allowedLogins) = parseChannelAccess(c)
-        val watchDrops = dropsArr?.let { arr ->
-            (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
-                .filter { it.optInt("requiredMinutesWatched", 0) > 0 }
-        }
-        val progressStates = watchDrops.orEmpty().map { drop ->
+        val progressStates = watchDrops.map { drop ->
             val own = drop.optJSONObject("self")
             val required = drop.optInt("requiredMinutesWatched", 0)
             val minutes = own?.optInt("currentMinutesWatched", -1) ?: -1
@@ -522,7 +518,7 @@ object TwitchGqlClient {
             }
         }
         val progress = when {
-            progressStates.isNotEmpty() && progressStates.all { it == WatchProgress.COMPLETE } -> WatchProgress.COMPLETE
+            !unknownDetail && progressStates.isNotEmpty() && progressStates.all { it == WatchProgress.COMPLETE } -> WatchProgress.COMPLETE
             progressStates.any { it == WatchProgress.PENDING } -> WatchProgress.PENDING
             else -> WatchProgress.UNKNOWN
         }
@@ -540,7 +536,7 @@ object TwitchGqlClient {
             hasWatchableDrops = hasWatchable,
             channelAccess = access,
             allowedChannelLogins = allowedLogins,
-            watchableDropCount = watchDrops?.size,
+            watchableDropCount = if (unknownDetail) null else watchDrops.size,
             watchProgress = progress
         )
     }
@@ -582,7 +578,7 @@ object TwitchGqlClient {
             base.channelAccess == ChannelAccess.RESTRICTED && update.channelAccess == ChannelAccess.RESTRICTED && update.allowedChannelLogins.isEmpty() -> base
             else -> update
         }
-        val details = if (update.watchableDropCount != null) update else base
+        val details = if (update.watchableDropCount != null || (update.hasWatchableDrops && !base.hasWatchableDrops)) update else base
         return base.copy(
             status = update.status,
             startAtMs = update.startAtMs ?: base.startAtMs,

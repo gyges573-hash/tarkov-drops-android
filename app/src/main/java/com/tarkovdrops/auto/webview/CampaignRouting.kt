@@ -20,6 +20,28 @@ internal object CampaignRouting {
     fun active(campaigns: List<GqlDropCampaign>, target: TargetGame, now: Long): List<GqlDropCampaign> =
         campaigns.filter { it.isActiveAt(now) && it.hasWatchableDrops && matches(it.gameKey, target) }.distinctBy { it.id }
 
+    fun pendingWatch(campaigns: List<GqlDropCampaign>, target: TargetGame, now: Long): List<GqlDropCampaign> =
+        active(campaigns, target, now).filter { it.watchProgress != WatchProgress.COMPLETE }
+
+    /** Reconcile positive page evidence by exact ID; unbound DOM evidence remains unknown progress.
+        This is not a reward claim and never infers completion from title or same-game grouping. */
+    fun pendingPageGames(campaigns: List<GqlDropCampaign>, target: TargetGame, now: Long,
+                         rules: List<ParticipantRule>, completedIds: Set<String>): Set<String> {
+        val settled = settledCampaigns(campaigns, completedIds)
+        val pending = pendingWatch(settled, target, now).map { it.gameKey }.toMutableSet()
+        for (game in listOf("eft", "arena")) {
+            if (validRows(settled, target, now, game, rules).any { !it.unrestricted && it.campaignId !in completedIds }) pending.add(game)
+        }
+        for (rule in rules.filter { it.unrestricted }) {
+            if (!matches(rule.gameKey, target) || !rule.watchable || !rule.active || rule.scopeKey.isBlank() || rule.campaignId in completedIds) continue
+            val known = settled.singleOrNull { it.id == rule.campaignId }
+            // Unbound general row is independent unknown progress, not an invented ID.
+            if (known == null || (known.isActiveAt(now) && known.watchProgress != WatchProgress.COMPLETE &&
+                    (known.hasWatchableDrops || known.watchableDropCount == null))) pending.add(rule.gameKey)
+        }
+        return pending
+    }
+
     private fun matches(gameKey: String, target: TargetGame) = when (target) {
         TargetGame.EFT_ONLY -> gameKey == "eft"
         TargetGame.ARENA_ONLY -> gameKey == "arena"
@@ -151,7 +173,7 @@ internal object CampaignRouting {
         // A genuinely different explicit campaign ID must not inherit an older campaign's completion.
         val relevant = restricted.filter { c -> if (rule.campaignId != null) c.id == rule.campaignId
             else rule.logins.isNotEmpty() && rule.logins.all { it in c.allowedChannelLogins } }
-        return relevant.isNotEmpty() && relevant.none { it.isActiveAt(now) && it.hasWatchableDrops && it.watchProgress != WatchProgress.COMPLETE }
+        return relevant.isNotEmpty() && relevant.none { it.isActiveAt(now) && (it.hasWatchableDrops || it.watchableDropCount == null) && it.watchProgress != WatchProgress.COMPLETE }
     }
 
     private fun validRows(campaigns: List<GqlDropCampaign>, target: TargetGame, now: Long,
@@ -169,7 +191,7 @@ internal object CampaignRouting {
             if (id != null) {
                 val known = sameGame.singleOrNull { it.id == id }
                 if (known == null) !rule.unrestricted && !conflictsFinished(rule, sameGame, now)
-                else known.isActiveAt(now) && known.hasWatchableDrops && known.watchProgress != WatchProgress.COMPLETE &&
+                else known.isActiveAt(now) && (known.hasWatchableDrops || known.watchableDropCount == null) && known.watchProgress != WatchProgress.COMPLETE &&
                     (!rule.unrestricted || known.channelAccess == ChannelAccess.ALL)
             } else {
                 // No inferred ID, no union with an unrelated campaign. Ambiguous rows that overlap a
@@ -201,9 +223,11 @@ internal object CampaignRouting {
         val ambiguousNamed = rules.any { rule -> rule.gameKey == gameKey && rule.scopeKey.isNotBlank() && rule.watchable && rule.active &&
             !rule.unrestricted && rule.logins.isNotEmpty() &&
             (campaigns.singleOrNull { it.id == rule.campaignId }?.let {
-                it.isActiveAt(now) && it.hasWatchableDrops && it.watchProgress != WatchProgress.COMPLETE
+                it.isActiveAt(now) && (it.hasWatchableDrops || it.watchableDropCount == null) && it.watchProgress != WatchProgress.COMPLETE
             } ?: !conflictsFinished(rule, campaigns, now)) }
-        val explicitNamed = named.isNotEmpty() || ambiguousNamed || pending.any { it.channelAccess == ChannelAccess.RESTRICTED }
+        val unresolvedRestricted = campaigns.any { it.gameKey == gameKey && it.isActiveAt(now) && !it.hasWatchableDrops &&
+            it.watchableDropCount == null && it.channelAccess == ChannelAccess.RESTRICTED && it.watchProgress != WatchProgress.COMPLETE }
+        val explicitNamed = named.isNotEmpty() || ambiguousNamed || unresolvedRestricted || pending.any { it.channelAccess == ChannelAccess.RESTRICTED }
         // General-only must have independent open campaign + explicit category instruction + complete current page.
         // A linked unknown or a partial/empty scanner response never proves no named campaign exists.
         val openRows = rules.filter { it.gameKey == gameKey && it.scopeKey.isNotBlank() && it.watchable && it.active && it.unrestricted &&
@@ -234,6 +258,46 @@ internal object CampaignRouting {
 
     fun settledScanStep(containers: Int, bottom: Boolean, observed: Boolean, expanded: Boolean, rowCount: Int): Boolean =
         observed && !expanded && ((containers > 0 && bottom) || (containers == 0 && rowCount > 0))
+
+    /** The same-day completed-ID fast path cannot discard an unbound/new page row. */
+    fun canSkipColdInventory(currentIds: Set<String>, savedIds: Set<String>, campaigns: List<GqlDropCampaign>,
+                             target: TargetGame, now: Long, rules: List<ParticipantRule>, pageComplete: Boolean): Boolean {
+        if (!pageComplete || currentIds.isEmpty() || savedIds.isEmpty() || currentIds.any { it !in savedIds }) return false
+        val settled=settledCampaigns(campaigns,savedIds)
+        val unresolvedNamed=listOf("eft","arena").any { game -> validRows(settled,target,now,game,rules)
+            .any { !it.unrestricted && it.campaignId !in savedIds } }
+        val unresolvedOpen=rules.any { it.unrestricted && it.watchable && it.active && it.scopeKey.isNotBlank() &&
+            matches(it.gameKey,target) && it.campaignId !in savedIds }
+        return !unresolvedNamed && !unresolvedOpen
+    }
+
+    enum class ColdInventoryEvidence { PENDING, NO_PENDING, UNKNOWN }
+    fun coldInventoryEvidence(page: JSONObject?): ColdInventoryEvidence {
+        if (page == null || page.optBoolean("loggedOut",false) || !page.optBoolean("targetFound",false)) return ColdInventoryEvidence.UNKNOWN
+        val count=page.optInt("inProgressDropCount",-1)
+        if (count>0 || page.optBoolean("eftInProgress",false) || page.optBoolean("arenaInProgress",false)) return ColdInventoryEvidence.PENDING
+        if (page.optBoolean("pageLoaded",false) && count==0) return ColdInventoryEvidence.NO_PENDING
+        return ColdInventoryEvidence.UNKNOWN
+    }
+
+    /** Even an explicitly non-watchable target record is only a partial catalogue observation
+        until the official target page traversal has resolved all participating rows. */
+    fun hasActiveTargetCatalog(campaigns: List<GqlDropCampaign>, target: TargetGame, now: Long): Boolean =
+        campaigns.any { it.isActiveAt(now) && matches(it.gameKey, target) }
+
+    fun quickRetryUsedAfterPage(used: Boolean, complete: Boolean): Boolean = used && !complete
+
+    /** Startup cannot conclude "no drops" from incomplete target evidence; paid-only complete is inactive. */
+    fun needsStartupRetry(active: Boolean, pageComplete: Boolean, unknownTarget: Boolean,
+                          inventoryPending: Boolean, lookupFailed: Boolean): Boolean =
+        !active && (inventoryPending || (!pageComplete && (unknownTarget || lookupFailed)))
+
+    /** Scan completion is about the official page traversal and resolved scoped evidence,
+        never inventory progress, a game/title mention, or an unknown GQL campaign. */
+    fun scanCanComplete(traversed: Boolean, exactPage: Boolean, loggedOut: Boolean, unresolved: Boolean,
+                        scanError: Boolean, positiveRows: Int, nonWatchRows: Int): Boolean =
+        traversed && exactPage && !loggedOut && !unresolved && !scanError && (positiveRows > 0 || nonWatchRows > 0)
+
 
     fun preferredChannels(
         campaigns: List<GqlDropCampaign>, target: TargetGame, now: Long,

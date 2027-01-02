@@ -150,6 +150,12 @@ class DropsForegroundService : LifecycleService() {
     @Volatile private var routingPageAt = 0L
     @Volatile private var routingPageComplete = false
     @Volatile private var lastRoutingRefreshAttempt = 0L
+    @Volatile private var lastNoRouteLogAt = 0L
+    @Volatile private var lastNoRouteReason = ""
+    @Volatile private var quickRouteRetryUsed = false
+    @Volatile private var startupRouteRetryPending = false
+    @Volatile private var lastInventoryWatchTarget: TargetGame? = null
+    @Volatile private var lastInventoryWatchPendingAt = 0L
     private var pausedNetworkReason: String = ""
     private var lastCheckTimeStr: String = ""
     private var nextCheckTimeStr: String = ""
@@ -357,19 +363,32 @@ class DropsForegroundService : LifecycleService() {
             }
 
             // First check /drops/campaigns (expands Tarkov accordion to parse exact end dates too)
-            val campOutcome = checkTarkovCampaignNow(
+            var campOutcome = checkTarkovCampaignNow(
                 manual = false,
                 notifyOnStart = true,
                 allowStartIfAlreadyCompletedSig = false
             )
+            if (campOutcome == CampaignCheckOutcome.TRANSIENT_ERROR && startupRouteRetryPending) {
+                delay(ROUTE_QUICK_RETRY_MS)
+                campOutcome = checkTarkovCampaignNow(manual=false, notifyOnStart=true, allowStartIfAlreadyCompletedSig=false)
+            }
             if (campOutcome == CampaignCheckOutcome.STARTED_WATCHING) {
                 return@launch
+            }
+            if (campOutcome == CampaignCheckOutcome.TRANSIENT_ERROR && startupRouteRetryPending) {
+                // Cold wake performs at most one quick and one regular bounded retry.
+                // A still-unresolved page is not a confirmed empty campaign; schedule the next normal wake.
+                nextCheckTimeStr = formatTimeOffset(CAMPAIGN_RETRY_ERROR_MS)
+                refreshServiceNotification()
+                delay(CAMPAIGN_RETRY_ERROR_MS)
+                campOutcome = checkTarkovCampaignNow(manual=false, notifyOnStart=true, allowStartIfAlreadyCompletedSig=false)
+                if (campOutcome == CampaignCheckOutcome.STARTED_WATCHING) return@launch
             }
 
             // No new watchable drops right now -> schedule next alarm and shut down cleanly to save 100% battery
             val wakeMs = AutoWakeScheduler.scheduleSmartNextWake(this@DropsForegroundService)
             val whenStr = CampaignScheduleParser.formatShortDateTime(wakeMs)
-            DropsStateRepository.log("새 드롭스 없음 -> 절전 종료 (다음 자동 기상: $whenStr)")
+            DropsStateRepository.log(if (campOutcome == CampaignCheckOutcome.TRANSIENT_ERROR) "캠페인 확인 실패 -> 다음 자동 확인 $whenStr" else "새 드롭스 없음 -> 절전 종료 (다음 자동 기상: $whenStr)")
             stopSelf()
         }
     }
@@ -421,8 +440,9 @@ class DropsForegroundService : LifecycleService() {
         }
     }
 
-    private suspend fun runCampaignWaitLoop() {
+    private suspend fun runCampaignWaitLoop(allowInitialQuickRetry: Boolean = true) {
         var firstCheck = true
+        var startupQuickUsed = !allowInitialQuickRetry
         while (lifecycleScope.isActive &&
             (currentMode == ServiceMode.CHECKING || currentMode == ServiceMode.WAITING_FOR_DROPS)
         ) {
@@ -456,9 +476,10 @@ class DropsForegroundService : LifecycleService() {
             when (outcome) {
                 CampaignCheckOutcome.STARTED_WATCHING -> return
                 CampaignCheckOutcome.TRANSIENT_ERROR -> {
-                    nextCheckTimeStr = formatTimeOffset(CAMPAIGN_RETRY_ERROR_MS)
+                    val retry = if (startupRouteRetryPending && !startupQuickUsed) { startupQuickUsed=true; ROUTE_QUICK_RETRY_MS } else CAMPAIGN_RETRY_ERROR_MS
+                    nextCheckTimeStr = formatTimeOffset(retry)
                     refreshServiceNotification()
-                    delay(CAMPAIGN_RETRY_ERROR_MS)
+                    delay(retry)
                 }
                 CampaignCheckOutcome.INACTIVE -> {
                     nextCheckTimeStr = formatTimeOffset(CAMPAIGN_POLL_INTERVAL_MS)
@@ -474,6 +495,7 @@ class DropsForegroundService : LifecycleService() {
         notifyOnStart: Boolean,
         allowStartIfAlreadyCompletedSig: Boolean = true
     ): CampaignCheckOutcome = campaignMutex.withLock {
+        startupRouteRetryPending = false
         val (allowed, _) = isNetworkAllowed()
         if (!allowed || !TwitchConfig.isLoggedIn()) return@withLock CampaignCheckOutcome.TRANSIENT_ERROR
 
@@ -494,8 +516,9 @@ class DropsForegroundService : LifecycleService() {
         if (gqlRes.authExpired) {
             result = JSONObject().put("loggedOut", true)
         } else if (gqlRes.ok && (gqlRes.campaigns.isNotEmpty() || gqlRes.totalCampaignsOnTwitch > 0)) {
-            val activeWatchable = CampaignRouting.active(routingCampaigns, targetGame, System.currentTimeMillis())
-            lastSeenWatchableCampaignIds = activeWatchable.map { it.id }.toSet()
+            val allWatchable = CampaignRouting.active(routingCampaigns, targetGame, System.currentTimeMillis())
+            lastSeenWatchableCampaignIds = allWatchable.map { it.id }.toSet()
+            val activeWatchable = allWatchable.filter { it.watchProgress != WatchProgress.COMPLETE }
             val eftCamps = activeWatchable.filter { it.gameKey == "eft" }
             val arenaCamps = activeWatchable.filter { it.gameKey == "arena" }
             val endArr = org.json.JSONArray()
@@ -640,6 +663,14 @@ class DropsForegroundService : LifecycleService() {
             val pageRules = CampaignRouting.parseRules(page.optJSONArray("participantRules"), targetGame)
             rememberRouting(CampaignRouting.merge(gqlRes.campaigns, pageCampaigns), pageRules, targetGame,
                 page.optBoolean("routingScanComplete", false))
+            val pendingGames = CampaignRouting.pendingPageGames(CampaignRouting.merge(gqlRes.campaigns,pageCampaigns), targetGame,
+                System.currentTimeMillis(),pageRules,recentInventoryCompleted(System.currentTimeMillis()))
+            for (game in listOf("eft","arena")) if (game !in pendingGames) {
+                page.put(game + "Active",false);page.put(game + "Title","")
+            }
+            page.put("active",pendingGames.isNotEmpty())
+            if (pendingGames.isEmpty()) page.put("endTimeTexts",org.json.JSONArray())
+
         } else {
             rememberRouting(gqlRes.campaigns, emptyList(), targetGame, false)
         }
@@ -672,6 +703,23 @@ class DropsForegroundService : LifecycleService() {
         val arenaTitle = res.optString("arenaTitle", "")
         val total = res.optInt("totalCampaigns", 0)
         lastCheckTimeStr = formatTimeOffset(0L)
+        val startupNow = System.currentTimeMillis()
+        val currentPendingInventory = lastInventoryWatchTarget == targetGame && lastInventoryWatchPendingAt > 0L &&
+            startupNow - lastInventoryWatchPendingAt in 0..900_000L
+        val unresolvedTarget = CampaignRouting.hasActiveTargetCatalog(routingCampaigns, targetGame, startupNow) ||
+            res.optBoolean("participantScopeUnresolved", false) || res.optInt("targetCollapsedCount",0)>0
+        // A partial lookup can hide additional target cards even when the only direct record is paid-only.
+        // A complete foreign/no-target traversal can still settle inactive, with no use of global campaign count.
+        val lookupFailed = !gqlRes.ok || !res.optBoolean("routingTraversalComplete", false)
+        if (CampaignRouting.needsStartupRetry(active, routingPageComplete, unresolvedTarget, currentPendingInventory, lookupFailed)) {
+            startupRouteRetryPending = true
+            currentMode = ServiceMode.WAITING_FOR_DROPS
+            DropsStateRepository.update { it.copy(mode=ServiceMode.WAITING_FOR_DROPS, currentChannel="확인 중 (재생 OFF)",
+                playerState="캠페인 확인 중 · 재검색 대기",dropProgressText="시청 가능한 캠페인 추가 확인 필요") }
+            refreshServiceNotification()
+            DropsStateRepository.log("캠페인 확인 미완료 · 재검색 대기 (대상 정보 $unresolvedTarget, 인벤토리 진행 $currentPendingInventory)")
+            return@withLock CampaignCheckOutcome.TRANSIENT_ERROR
+        }
         recordCampaignEndDates(res)
 
         if (active) {
@@ -705,12 +753,13 @@ class DropsForegroundService : LifecycleService() {
                         currentIds.any { it !in savedIds }
 
                     if (!hasBrandNewGqlId) {
-                        if (currentIds.isNotEmpty() && savedIds.isNotEmpty() && currentIds.all { it in savedIds }) {
+                        val now = System.currentTimeMillis()
+                        if (CampaignRouting.canSkipColdInventory(currentIds,savedIds,routingCampaigns,targetGame,now,pageRulesAt(now),routingPageComplete)) {
                             DropsStateRepository.log("예약 확인: 오늘 드롭스 완료됨(신규 캠페인 없음) -> 웹뷰 없이 절전 복귀")
                             return@withLock CampaignCheckOutcome.INACTIVE
                         }
 
-                        var hasNewInProgress = false
+                        var inventoryEvidence = CampaignRouting.ColdInventoryEvidence.UNKNOWN
                         withScanViewport {
                             var invWv: BackgroundWebView? = null
                             try {
@@ -736,15 +785,12 @@ class DropsForegroundService : LifecycleService() {
                                 val invJs = TwitchScripts.scanInventoryJs(targetGame.jsMode)
                                 val invRes = pollUntilReady(initialDelayMs = 3_000L, stepMs = 1_200L, maxAttempts = 4) {
                                     val r = evalWebViewJson(invWv, invJs)
-                                    val ready = r != null && (
-                                        r.optBoolean("targetFound", false) ||
-                                            r.optBoolean("pageLoaded", false) ||
-                                            r.optBoolean("loggedOut", false)
-                                        )
+                                    val ready = r?.optBoolean("loggedOut", false) == true ||
+                                        CampaignRouting.coldInventoryEvidence(r) != CampaignRouting.ColdInventoryEvidence.UNKNOWN
                                     r to ready
                                 }
                                 recordCampaignEndDates(invRes)
-                                hasNewInProgress = (invRes?.optInt("inProgressDropCount", 0) ?: 0) > 0
+                                inventoryEvidence = CampaignRouting.coldInventoryEvidence(invRes)
                             } finally {
                                 withContext(NonCancellable + Dispatchers.Main.immediate) {
                                     invWv?.let { wv ->
@@ -759,9 +805,20 @@ class DropsForegroundService : LifecycleService() {
                                 }
                             }
                         }
-                        if (!hasNewInProgress) {
-                            DropsStateRepository.log("예약 확인: 오늘 드롭스 이미 완료됨 -> 다음 :02/:32까지 절전 대기")
-                            return@withLock CampaignCheckOutcome.INACTIVE
+                        when(inventoryEvidence) {
+                            CampaignRouting.ColdInventoryEvidence.PENDING -> Unit // existing strict route selection still gates playback
+                            CampaignRouting.ColdInventoryEvidence.NO_PENDING -> {
+                                DropsStateRepository.log("자동 확인: 현재 인벤토리 진행 보상 없음 · 다음 확인 대기")
+                                return@withLock CampaignCheckOutcome.INACTIVE
+                            }
+                            CampaignRouting.ColdInventoryEvidence.UNKNOWN -> {
+                                startupRouteRetryPending=true
+                                currentMode=ServiceMode.WAITING_FOR_DROPS
+                                DropsStateRepository.update { it.copy(mode=ServiceMode.WAITING_FOR_DROPS, currentChannel="확인 중 (재생 OFF)", playerState="인벤토리 확인 중 · 재검색 대기") }
+                                refreshServiceNotification()
+                                DropsStateRepository.log("현재 인벤토리 확인 미완료 · 재검색 대기")
+                                return@withLock CampaignCheckOutcome.TRANSIENT_ERROR
+                            }
                         }
                     }
                 }
@@ -846,6 +903,7 @@ class DropsForegroundService : LifecycleService() {
         firstHealthyStreamAtMs = 0L
         allDoneConfirmStreak = 0
         lastAllDoneConfirmAtMs = 0L
+        quickRouteRetryUsed = false
         currentInventoryIntervalMs = INVENTORY_NORMAL_MS
 
         DropsStateRepository.update {
@@ -1543,7 +1601,8 @@ class DropsForegroundService : LifecycleService() {
                 if (activeChannel != null) {
                     withTimeoutOrNull(HEALTH_RECOVER_MS) { instantSwitchSignal.receive() }
                 } else {
-                    delay(HEALTH_RECOVER_MS)
+                    // Incomplete routing is not a player failure; avoid noisy 12-second retries.
+                    withTimeoutOrNull(if (!routingPageComplete && !quickRouteRetryUsed) ROUTE_QUICK_RETRY_MS else ROUTE_WAIT_RETRY_MS) { instantSwitchSignal.receive() }
                 }
                 continue
             }
@@ -1587,6 +1646,7 @@ class DropsForegroundService : LifecycleService() {
         applyInventoryCompleted(now)
         if (pageComplete != null) {
             routingPageComplete = pageComplete
+            quickRouteRetryUsed = CampaignRouting.quickRetryUsedAfterPage(quickRouteRetryUsed, pageComplete)
             routingPageSeen = CampaignRouting.retainPageRules(routingPageSeen, pageRules.orEmpty(), pageComplete, now)
             if (pageComplete || !pageRules.isNullOrEmpty()) routingPageAt = now
         } else if (now - routingPageAt > 15 * 60_000L) {
@@ -1775,7 +1835,10 @@ class DropsForegroundService : LifecycleService() {
     private suspend fun findAndOpenTargetChannel() {
         val targetGame = prefs.targetGame
         val refreshAt = System.currentTimeMillis()
-        if (refreshAt - lastRoutingRefreshAttempt >= 60_000L && (!routingPageComplete || refreshAt - routingPageAt > 15 * 60_000L)) {
+        val quickRetry = !routingPageComplete && !quickRouteRetryUsed
+        val delayBeforeRefresh = if (quickRetry) ROUTE_QUICK_RETRY_MS else ROUTE_WAIT_RETRY_MS
+        if (refreshAt - lastRoutingRefreshAttempt >= delayBeforeRefresh && (!routingPageComplete || refreshAt - routingPageAt > 15 * 60_000L)) {
+            if (quickRetry) quickRouteRetryUsed = true
             refreshCampaignRouting(targetGame)
         }
         watchMutex.withLock {
@@ -1868,10 +1931,20 @@ class DropsForegroundService : LifecycleService() {
         if (target == null) {
             activeChannel = null
             // Do not leave the last failed/mismatched candidate playing while waiting for an eligible route.
-            loadWatchUrl("about:blank")
-            val waitingNamed = anyNamedPending(targetGame, System.currentTimeMillis())
-            val reason = if (waitingNamed) "지정 채널 라이브 확인 불가 · 재시도 대기" else if (!routingPageComplete) "캠페인 확인 중 · 재검색 대기" else "라이브 방송 대기 중"
-            DropsStateRepository.log(reason)
+            if (withContext(Dispatchers.Main) { watchWebView?.url } != "about:blank") loadWatchUrl("about:blank")
+            val stamp = System.currentTimeMillis()
+            val waitingNamed = anyNamedPending(targetGame, stamp)
+            val reason = when {
+                waitingNamed && campaignPreferred.isEmpty() -> "표시된 지정 채널 확인 중 · 재검색 대기"
+                waitingNamed -> "지정 채널 라이브 확인 불가 · 재시도 대기"
+                !routingPageComplete -> "캠페인 확인 중 · 재검색 대기"
+                !generalAvailable -> "일반 시청 대상 확인 불가 · 재검색 대기"
+                else -> "라이브 방송 대기 중"
+            }
+            if (reason != lastNoRouteReason || stamp - lastNoRouteLogAt >= ROUTE_WAIT_RETRY_MS) {
+                DropsStateRepository.log("$reason (지정 후보 ${campaignPreferred.size}, 확인된 일반 ${if (generalAvailable) 1 else 0}, 페이지 ${if (routingPageComplete) "완료" else "부분"})")
+                lastNoRouteReason = reason; lastNoRouteLogAt = stamp
+            }
             DropsStateRepository.update {
                 it.copy(
                     currentChannel = "-",
@@ -1935,6 +2008,9 @@ class DropsForegroundService : LifecycleService() {
         val inspect = TwitchScripts.checkTarkovCampaignJs(target.jsMode, expandMatching = false)
         var result: JSONObject? = null
         var bottomChecks = 0
+        var steps = 0
+        var scrollContainers = -1
+        var lastBottom = false
         // Bound the whole optional scan, including slow WebView callbacks. Keep the
         // last successful partial result on timeout rather than blocking inventory polling.
         val completed = withTimeoutOrNull(30_000L) {
@@ -1947,15 +2023,18 @@ class DropsForegroundService : LifecycleService() {
             if (result?.optBoolean("loggedOut", false) == true) return@withTimeoutOrNull true
             for (step in 0 until 24) {
                 val state = evalWebViewJson(wv, TwitchScripts.SCROLL_CAMPAIGN_PAGE_STEP_JS)
-                delay(900L)
+                steps++
+                scrollContainers = state?.optInt("containers", -1) ?: -1
+                lastBottom = state?.optBoolean("bottom", false) == true
+                delay(if (result?.optBoolean("expandedJustNow", false) == true) 900L else 600L)
                 val refreshed = evalWebViewJson(wv, expand)
                 result = refreshed ?: result
                 if (refreshed?.optBoolean("loggedOut", false) == true) return@withTimeoutOrNull true
                 // Two bottom readings allow newly expanded/lazy-loaded content to grow.
                 val settled = CampaignRouting.settledScanStep(state?.optInt("containers", -1) ?: -1,
-                    state?.optBoolean("bottom", false) == true, refreshed != null,
-                    refreshed?.optBoolean("expandedJustNow", true) != false,
-                    refreshed?.optJSONArray("participantRules")?.length() ?: 0)
+                    state?.optBoolean("bottom", false) == true, refreshed != null && refreshed.optBoolean("scanError", false) == false,
+                    refreshed?.optBoolean("expandedJustNow", true) != false || refreshed.optInt("targetCollapsedCount", 0) > 0,
+                    (refreshed?.optJSONArray("participantRules")?.length() ?: 0) + (refreshed?.optInt("domNonWatchCount", 0) ?: 0))
                 bottomChecks = if (settled) bottomChecks + 1 else 0
                 if (bottomChecks >= 2) break
             }
@@ -1964,13 +2043,17 @@ class DropsForegroundService : LifecycleService() {
             result = finalPage ?: result
             bottomChecks >= 2 && finalPage != null
         } ?: false
-        if (!completed) DropsStateRepository.log("캠페인 목록 일부 추가 확인 필요 · 확인된 정보 유지")
         result?.let { page ->
             val uri = try { java.net.URI(page.optString("url", "")) } catch (_: Exception) { null }
             val exactPage = uri?.scheme == "https" && uri.host in setOf("www.twitch.tv", "twitch.tv", "m.twitch.tv") && uri.path?.trimEnd('/') == "/drops/campaigns"
-            page.put("routingScanComplete", completed && exactPage && !page.optBoolean("loggedOut", false) &&
-                !page.optBoolean("participantScopeUnresolved", false))
-        }
+            val rows = CampaignRouting.parseRules(page.optJSONArray("participantRules"), target)
+            val verified = CampaignRouting.scanCanComplete(completed, exactPage, page.optBoolean("loggedOut", false),
+                page.optBoolean("participantScopeUnresolved", false) || page.optInt("targetCollapsedCount",0)>0, page.optBoolean("scanError", false), rows.size, page.optInt("domNonWatchCount", 0))
+            page.put("routingScanComplete", verified)
+            page.put("routingTraversalComplete", completed && exactPage && !page.optBoolean("loggedOut", false) &&
+                !page.optBoolean("participantScopeUnresolved", false) && !page.optBoolean("scanError", false) && page.optInt("targetCollapsedCount",0)==0)
+            DropsStateRepository.log("캠페인 페이지 ${if (verified) "완료" else "부분"}: 제목 ${page.optInt("participantHeadingCount")}, 지정 ${rows.count { !it.unrestricted }}, 일반 ${rows.count { it.unrestricted }}, 비시청 ${page.optInt("domNonWatchCount")}, 접힘 ${page.optInt("targetCollapsedCount")}, 미확인 ${page.optBoolean("participantScopeUnresolved")}, GQL 시청/미확인/비시청 ${page.optInt("gqlWatchableCount")}/${page.optInt("gqlUnknownCount")}/${page.optInt("gqlNonWatchableCount")}, 스크롤 $steps/$scrollContainers, 하단 $lastBottom, 정착 $bottomChecks, 탐색완료 $completed, 주소확인 $exactPage, 오류 ${page.optBoolean("scanError")}")
+        } ?: DropsStateRepository.log("캠페인 페이지 응답 없음 · 재검색 대기")
         return result
     }
 
@@ -2263,6 +2346,10 @@ class DropsForegroundService : LifecycleService() {
                 val rawCompleted = result.optInt("completedDropCount", readyToClaim)
                 val rawTotal = result.optInt("totalDropCount", inProgressCount + rawCompleted)
                 val targetFound = result.optBoolean("targetFound", false)
+                if(pageLoaded && targetFound) {
+                    lastInventoryWatchTarget=targetGame
+                    lastInventoryWatchPendingAt=if(inProgressCount>0) System.currentTimeMillis() else 0L
+                }
                 val eftInProgress = result.optBoolean("eftInProgress", false)
                 val arenaInProgress = result.optBoolean("arenaInProgress", false)
                 val needsLink = result.optBoolean("needsAccountLink", false)
@@ -3095,6 +3182,8 @@ class DropsForegroundService : LifecycleService() {
 
         private const val HEALTH_STEADY_MS = 60_000L
         private const val HEALTH_RECOVER_MS = 12_000L
+        private const val ROUTE_WAIT_RETRY_MS = 60_000L
+        private const val ROUTE_QUICK_RETRY_MS = 18_000L
 
         private const val INVENTORY_NEAR_COMPLETE_MS = 90_000L
         private const val INVENTORY_NORMAL_MS = 300_000L

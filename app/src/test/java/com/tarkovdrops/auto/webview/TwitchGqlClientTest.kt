@@ -72,6 +72,9 @@ class TwitchGqlClientTest {
         assertEquals("Winter Drops 26/27 day 2", result.campaigns[0].name)
         assertEquals("eft", result.campaigns[0].gameKey)
         assertEquals("Winter 26/27 Sub Reward", result.campaigns[1].name)
+        assertFalse(result.campaigns[1].hasWatchableDrops)
+        assertEquals(null, result.campaigns[1].watchableDropCount)
+        assertTrue(CampaignRouting.active(result.campaigns, TargetGame.BOTH, nowMs).isEmpty())
         assertEquals("Arena Winter Drops", result.campaigns[2].name)
         assertEquals("arena", result.campaigns[2].gameKey)
         assertEquals("UPCOMING", result.campaigns[2].status)
@@ -162,4 +165,30 @@ class TwitchGqlClientTest {
         assertFalse(result.ok)
         assertTrue(result.authExpired)
     }
+    @Test fun threeConcurrentCampaignsSameTitleAndMixedSubscriptionReward() {
+        // Public example IDs only in this fixture; production routes by actual fetched data and explicit rows.
+        val now = Instant.parse("2027-01-03T00:00:00Z").toEpochMilli()
+        val day="866e604b-c43b-4213-9a9f-3f0290502aa0"; val named="a93e191c-b866-427c-8b15-845c82a2501f"; val sub="a4acf14d-9ecc-4689-abee-b3eb9601c99e"
+        fun camp(id: String, name: String, rewards: List<org.json.JSONObject>) = org.json.JSONObject().put("id",id).put("name",name)
+            .put("status","ACTIVE").put("game",org.json.JSONObject().put("slug","escape-from-tarkov"))
+            .put("timeBasedDrops",org.json.JSONArray(rewards))
+        fun reward(m: Int,subs: Int=0,done: Boolean=false) = org.json.JSONObject().put("requiredMinutesWatched",m).put("requiredSubs",subs)
+            .put("self",org.json.JSONObject().put("currentMinutesWatched",if(done)m else 0).put("isClaimed",done))
+        val raw=org.json.JSONArray(listOf(camp(day,"Winter Drops day 7",(1..10).map { reward(30*it) }),
+            camp(named,"Winter Drops day 7",(1..5).map { reward(60*it) }),camp(sub,"Winter 26/27 Sub Reward",listOf(reward(15),reward(15,5)))))
+        val campaigns=TwitchGqlClient.parsePageCampaigns(raw,TargetGame.EFT_ONLY,now)
+        assertEquals(setOf(day,named,sub),campaigns.map{it.id}.toSet())
+        assertEquals(listOf(10,5,1),campaigns.map{it.watchableDropCount})
+        val mixedDone=TwitchGqlClient.parsePageCampaigns(org.json.JSONArray(listOf(camp(sub,"Winter 26/27 Sub Reward",listOf(reward(15,done=true),reward(15,5))))),TargetGame.EFT_ONLY,now).single()
+        assertEquals(WatchProgress.COMPLETE,mixedDone.watchProgress)
+        assertTrue(CampaignRouting.pendingWatch(listOf(mixedDone),TargetGame.EFT_ONLY,now).isEmpty())
+        val rows=listOf(ParticipantRule("eft",emptyList(),true,day,"general",true,true),ParticipantRule("eft",listOf("battlestategames","huntpremier"),false,named,"named",true,true))
+        val scope=CampaignRouting.playbackScope(campaigns,TargetGame.EFT_ONLY,now,"eft",rows,true)
+        assertEquals(setOf("battlestategames","huntpremier"),scope.namedLogins);assertFalse(scope.allowsGeneralFallback(true))
+        assertEquals(setOf("eft"),CampaignRouting.pendingPageGames(campaigns,TargetGame.EFT_ONLY,now,rows,setOf()))
+        assertTrue(CampaignRouting.pendingPageGames(campaigns,TargetGame.EFT_ONLY,now,rows,setOf(day,named,sub)).isEmpty())
+        val unknown=TwitchGqlClient.parsePageCampaigns(org.json.JSONArray(listOf(camp(sub,"Unknown reward",listOf(org.json.JSONObject().put("id","missing"))))),TargetGame.EFT_ONLY,now).single()
+        assertFalse(unknown.hasWatchableDrops);assertEquals(null,unknown.watchableDropCount)
+    }
+
 }
