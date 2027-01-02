@@ -250,7 +250,13 @@ object TwitchScripts {
             videoHeight: 0,
             chatCollapsed: true,
             qualityDowngradeTriggered: false,
-            playerError: ''
+            playerError: '',
+            ownerLogin: '',
+            primaryMediaId: '',
+            primaryTime: 0,
+            primaryReadyState: 0,
+            primaryPaused: true,
+            primaryAd: false
           };
 
           try {
@@ -337,6 +343,52 @@ object TwitchScripts {
               result.detectedGame = bestGame;
               result.isTargetGame = matched;
             }
+
+            // Observe the named live channel and a unique main player. No playback or credit commands.
+            // A generic document video (preview, ad, mini-player, or old navigation) is not evidence.
+            try {
+              const owners = new Set();
+              const links = document.querySelectorAll(
+                'a[data-a-target="channel-header-channel-link"], a[data-a-target="channel-header-displayname"], ' +
+                '[data-a-target="channel-header-displayname"] a[href], [data-a-target="channel-header-displayname"]'
+              );
+              links.forEach(el => {
+                const a = el.matches('a[href]') ? el : el.closest('a[href]');
+                if (!a) {
+                  const text = (el.textContent || '').trim();
+                  if (el.getAttribute('data-a-target') === 'channel-header-displayname' &&
+                      /^[a-z0-9_]{2,30}$/i.test(text)) owners.add(text.toLowerCase());
+                  return;
+                }
+                const u = new URL(a.getAttribute('href'), location.href);
+                if (!/^(www\.|m\.)?twitch\.tv$/i.test(u.hostname)) return;
+                const m = u.pathname.match(/^\/([a-z0-9_]{2,30})\/?$/i);
+                if (m) owners.add(m[1].toLowerCase());
+              });
+              if (owners.size === 1) result.ownerLogin = Array.from(owners)[0];
+              const roots = document.querySelectorAll('[data-a-target="video-player"], [data-test-selector="video-player"]');
+              const primary = new Set();
+              roots.forEach(root => root.querySelectorAll('video').forEach(v => primary.add(v)));
+              result.primaryAd = Boolean(document.querySelector(
+                '[data-a-target="video-ad-label"], [data-test-selector="ad-banner-default-text"], [data-a-target="video-ad-countdown"]'
+              ));
+              if (primary.size === 1 && !result.primaryAd) {
+                const v = Array.from(primary)[0];
+                // Track DOM/media changes privately in the page. Never return the media URL.
+                if (!window.__tdIdentityMedia) window.__tdIdentityMedia = { next: 0, ids: new WeakMap(), doc: String(performance.timeOrigin || Date.now()) };
+                const registry = window.__tdIdentityMedia;
+                const src = v.currentSrc || '';
+                let event = registry.ids.get(v);
+                if (!event || event.src !== src) {
+                  event = { src: src, id: ++registry.next };
+                  registry.ids.set(v, event);
+                }
+                if (src) result.primaryMediaId = registry.doc + ':' + event.id;
+                result.primaryTime = Number(v.currentTime || 0);
+                result.primaryReadyState = Number(v.readyState || 0);
+                result.primaryPaused = Boolean(v.paused);
+              }
+            } catch (_) {}
 
             // 8) Inspect video element, enforce mute & 160p quality
             const video = document.querySelector('video');

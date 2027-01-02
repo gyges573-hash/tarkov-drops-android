@@ -39,6 +39,7 @@ import com.tarkovdrops.auto.data.TargetGame
 import com.tarkovdrops.auto.ui.MainActivity
 import com.tarkovdrops.auto.webview.BackgroundWebView
 import com.tarkovdrops.auto.webview.CampaignRouting
+import com.tarkovdrops.auto.webview.ChannelPlaybackVerifier
 import com.tarkovdrops.auto.webview.GqlDropCampaign
 import com.tarkovdrops.auto.webview.ParticipantRule
 import com.tarkovdrops.auto.webview.SeenCampaign
@@ -73,7 +74,6 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
-import kotlin.math.abs
 
 class DropsForegroundService : LifecycleService() {
 
@@ -116,7 +116,8 @@ class DropsForegroundService : LifecycleService() {
     private var activeChannelGameKey: String = "eft"
     @Volatile
     private var preferredBothGameKey: String = "eft"
-    private var lastVideoTime: Double = -1.0
+    private val playbackVerifier = ChannelPlaybackVerifier()
+    private var retriedIdentityMismatch = false
     private var lastVideoHeight: Int = 160
     private var lastChatCollapsed: Boolean = true
     private var stallCount: Int = 0
@@ -829,7 +830,7 @@ class DropsForegroundService : LifecycleService() {
         lastReadyToClaimAlertCount = 0
         pausedNetworkReason = ""
         stallCount = 0
-        lastVideoTime = -1.0
+        playbackVerifier.begin(null)
         isHealthyStreaming = false
         firstHealthyStreamAtMs = 0L
         allDoneConfirmStreak = 0
@@ -1024,7 +1025,7 @@ class DropsForegroundService : LifecycleService() {
             else -> {
                 val ch = activeChannel?.let { formatChannelDisplay(it, activeChannelGameKey) }
                 val nTitle = if (ch != null) {
-                    "시청 중 · $ch (${lastVideoHeight}p 음소거)"
+                    if (isHealthyStreaming) "시청 중 · $ch (${lastVideoHeight}p 음소거)" else "대상 채널 확인 중 · $ch"
                 } else {
                     "방송 탐색 중 · $targetBadge"
                 }
@@ -1213,6 +1214,8 @@ class DropsForegroundService : LifecycleService() {
     }
 
     private fun destroyWatchWebViewOnly() {
+        playbackVerifier.begin(null)
+        isHealthyStreaming = false
         try {
             watchWebView?.let { wv ->
                 wv.stopLoading()
@@ -1227,6 +1230,7 @@ class DropsForegroundService : LifecycleService() {
 
     private inner class WatchJsBridge {
         @JavascriptInterface
+        @Suppress("UNUSED_PARAMETER")
         fun onStreamEnded(reason: String?) {
             // Marshal off JavaBridge background thread onto Main to prevent data races
             lifecycleScope.launch(Dispatchers.Main) {
@@ -1235,10 +1239,8 @@ class DropsForegroundService : LifecycleService() {
                 if (now - lastStreamEndedSignalAt < 8_000L) return@launch
                 val currentCh = activeChannel ?: return@launch
                 lastStreamEndedSignalAt = now
-                DropsStateRepository.log("방송 종료 즉시 감지 ($currentCh · ${reason ?: "ended"}) -> 다른 방송으로 전환")
-                putOnCooldown(currentCh)
-                activeChannel = null
-                isHealthyStreaming = false
+                // Old document, ad and preview ended callbacks are only health-check hints.
+                if (playbackVerifier.ticket().expected != ChannelPlaybackVerifier.normalizeLogin(currentCh)) return@launch
                 instantSwitchSignal.trySend(Unit)
             }
         }
@@ -1290,6 +1292,16 @@ class DropsForegroundService : LifecycleService() {
                     favicon: android.graphics.Bitmap?
                 ) {
                     super.onPageStarted(view, url, favicon)
+                    if (isWatchView && view != null && view === watchWebView) {
+                        playbackVerifier.pageStarted()
+                        activeChannel?.let { channel ->
+                            if (isHealthyStreaming) {
+                                isHealthyStreaming = false
+                                updateUnconfirmedChannel(channel, "채널 이동 확인 중")
+                            }
+                            instantSwitchSignal.trySend(Unit)
+                        }
+                    }
                     if (isWatchView && isTwitchHost(url)) {
                         view?.evaluateJavascript(
                             TwitchScripts.enforceUltraLightJs(stealthThrottleRaf = !prefs.showPreview),
@@ -1300,8 +1312,17 @@ class DropsForegroundService : LifecycleService() {
                     }
                 }
 
+                override fun onPageCommitVisible(view: WebView?, url: String?) {
+                    super.onPageCommitVisible(view, url)
+                    if (isWatchView && view != null && view === watchWebView) playbackVerifier.pageCommitted(url, view.url)
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
+                    if (isWatchView && view != null && view === watchWebView) {
+                        // Background WebViews may only deliver finish. The JS/current URL must still agree.
+                        playbackVerifier.pageCommitted(url, view.url)
+                    }
                     CookieManager.getInstance().flush()
                     if (isWatchView && isTwitchHost(url)) {
                         view?.evaluateJavascript(
@@ -1357,6 +1378,8 @@ class DropsForegroundService : LifecycleService() {
         destroyWatchWebViewOnly()
         setupOverlayAndWatchWebView()
         activeChannel?.let { ch ->
+            playbackVerifier.begin(ch)
+            updateUnconfirmedChannel(ch, "재연결 확인 중")
             watchWebView?.loadUrl(TwitchConfig.channelUrl(ch))
         }
     }
@@ -1472,6 +1495,8 @@ class DropsForegroundService : LifecycleService() {
                 pausedNetworkReason = reason
                 DropsStateRepository.log("일시정지 ($reason)")
                 withContext(Dispatchers.Main) {
+                    playbackVerifier.begin(null)
+                    isHealthyStreaming = false
                     watchWebView?.loadUrl("about:blank")
                 }
                 releaseWakeLock()
@@ -1566,6 +1591,26 @@ class DropsForegroundService : LifecycleService() {
             prefs.preferredStreamersList(), routingPageRules.takeIf { now - routingPageAt <= 15 * 60_000L }.orEmpty())
     }
 
+    private fun routeScope(target: TargetGame, game: String, now: Long): CampaignRouting.PlaybackScope {
+        val campaigns = routingCampaigns.takeIf { now - routingUpdatedAt <= 15 * 60_000L }.orEmpty()
+        val page = routingPageRules.takeIf { now - routingPageAt <= 15 * 60_000L }.orEmpty()
+        return CampaignRouting.playbackScope(campaigns, target, now, game, page)
+    }
+
+    private fun anyNamedPending(target: TargetGame, now: Long): Boolean =
+        listOf("eft", "arena").any { routeScope(target, it, now).namedPending }
+
+    private fun routeEligibilityLabel(channel: String, game: String): String {
+        val now = System.currentTimeMillis()
+        val target = prefs.targetGame
+        val scope = routeScope(target, game, now)
+        return when {
+            scope.named(channel) -> " · 지정 캠페인 참여 대상"
+            anyNamedPending(target, now) && scope.independentGeneral -> " · 일반 캠페인만 (지정 대상 아님)"
+            else -> ""
+        }
+    }
+
     private suspend fun refreshCampaignRouting(target: TargetGame, prefetched: GqlCampaignFetchResult? = null) {
         try {
             refreshCampaignRoutingInternal(target, prefetched)
@@ -1648,27 +1693,48 @@ class DropsForegroundService : LifecycleService() {
 
         val now = System.currentTimeMillis()
         val campaignPreferred = routingPreferences(targetGame, now)
-        val preferred = (campaignPreferred + prefs.preferredStreamersList())
+        val namedPending = anyNamedPending(targetGame, now)
+        val generalAvailable = listOf("eft", "arena").any { routeScope(targetGame, it, now).independentGeneral }
+        val manual = prefs.preferredStreamersList().takeIf { !namedPending || generalAvailable }.orEmpty()
+        val preferred = (campaignPreferred + manual)
             .distinct().filter { !isOnCooldown(it, now) }
         for (candidate in preferred) {
             DropsStateRepository.log(if (candidate in campaignPreferred) "캠페인 참여 채널 확인: $candidate" else "선호 채널 확인: $candidate")
-            loadWatchUrl(TwitchConfig.channelUrl(candidate))
-            val health = pollUntilReady(initialDelayMs = 2_500L, stepMs = 1_500L, maxAttempts = 5) {
-                val h = evalWatchJson(TwitchScripts.checkStreamHealthJs(targetGame.jsMode))
-                val ready = h != null && (h.optBoolean("offline", false) || h.optBoolean("hasVideo", false))
+            openChannel(candidate)
+            val probe = pollUntilReady(initialDelayMs = 2_500L, stepMs = 1_500L, maxAttempts = 5) {
+                val h = captureWatchHealth(targetGame)
+                val ready = h != null && h.observation.confirmedChannel &&
+                    ((h.observation.statusReliable && h.health.optBoolean("offline", false)) ||
+                        h.health.optBoolean("hasVideo", false))
                 h to ready
             }
-            val offline = health?.optBoolean("offline", true) ?: true
-            val isTarget = health?.optBoolean("isTargetGame", true) ?: true
-            val detected = health?.optString("detectedGame", "eft") ?: "eft"
-            val hasVideo = health?.optBoolean("hasVideo", false) ?: false
-            if (!offline && isTarget && hasVideo) {
-                val gKey = if (detected == "arena") "arena" else "eft"
-                activateChannel(candidate, gKey)
-                return@withLock
-            } else {
-                putOnCooldown(candidate)
+            // Connecting candidates are allowed, but never adopt another or stale page.
+            val h = probe?.health
+            val identity = probe?.observation
+            val currentLogin = withContext(Dispatchers.Main) { ChannelPlaybackVerifier.channelLogin(watchWebView?.url) }
+            if (h != null && probe.ticket == playbackVerifier.ticket() &&
+                currentLogin == ChannelPlaybackVerifier.normalizeLogin(candidate) &&
+                identity?.landingMatches == true && identity.state != ChannelPlaybackVerifier.State.MISMATCH &&
+                !h.optBoolean("loggedOut", false) &&
+                (!identity.statusReliable || (!h.optBoolean("offline", false) && h.optBoolean("isTargetGame", true) &&
+                    (identity.state == ChannelPlaybackVerifier.State.AMBIGUOUS || h.optString("playerError", "").isBlank())))) {
+                val detected = if (identity.statusReliable) h.optString("detectedGame", "unknown") else "unknown"
+                val game = if (detected == "arena" || detected == "eft") detected else when (targetGame) {
+                    TargetGame.EFT_ONLY -> "eft"
+                    TargetGame.ARENA_ONLY -> "arena"
+                    TargetGame.BOTH -> preferredBothGameKey
+                }
+                val stamp = System.currentTimeMillis()
+                if (routeScope(targetGame, game, stamp).allowsChannel(candidate, anyNamedPending(targetGame, stamp))) {
+                    activateChannel(candidate, game)
+                    return@withLock
+                }
+                DropsStateRepository.log("지정 캠페인 참여 대상 미확인: $candidate")
             }
+            identity?.observedLogin?.takeIf { it != ChannelPlaybackVerifier.normalizeLogin(candidate) }?.let {
+                DropsStateRepository.log("후보 채널 불일치: $candidate / $it")
+            }
+            putOnCooldown(candidate)
         }
 
         var chosenChannel: String? = null
@@ -1677,6 +1743,9 @@ class DropsForegroundService : LifecycleService() {
 
         withScanViewport {
             for ((gameKey, urls) in directoryScanPlan(targetGame)) {
+                val stamp = System.currentTimeMillis()
+                // If only named participants are eligible, ordinary directory discovery cannot satisfy that campaign.
+                if (!routeScope(targetGame, gameKey, stamp).allowsGeneralFallback(anyNamedPending(targetGame, stamp))) continue
                 var discovered = scanDirectoryForChannels(urls[0])
                 if (discovered.isEmpty() && urls.size > 1) {
                     discovered = scanDirectoryForChannels(urls[1])
@@ -1694,11 +1763,15 @@ class DropsForegroundService : LifecycleService() {
         val target = chosenChannel
         if (target == null) {
             activeChannel = null
-            DropsStateRepository.log("라이브 방송 없음 · 잠시 후 재시도")
+            // Do not leave the last failed/mismatched candidate playing while waiting for an eligible route.
+            loadWatchUrl("about:blank")
+            val waitingNamed = anyNamedPending(targetGame, System.currentTimeMillis())
+            val reason = if (waitingNamed) "지정 채널 라이브 확인 불가 · 재시도 대기" else "라이브 방송 대기 중"
+            DropsStateRepository.log(reason)
             DropsStateRepository.update {
                 it.copy(
                     currentChannel = "-",
-                    playerState = "라이브 방송 대기 중",
+                    playerState = reason,
                     perfStatsText = buildPerfSummary()
                 )
             }
@@ -1707,8 +1780,19 @@ class DropsForegroundService : LifecycleService() {
         }
 
         val gLabel = if (chosenGameKey == "arena") "아레나" else "본편"
+        val stamp = System.currentTimeMillis()
+        if (!routeScope(targetGame, chosenGameKey, stamp).allowsChannel(target, anyNamedPending(targetGame, stamp))) {
+            DropsStateRepository.log("지정 채널 확인 불가 · 일반 캠페인 미확인")
+            loadWatchUrl("about:blank")
+            DropsStateRepository.update { it.copy(currentChannel = "-", playerState = "지정 채널 대기 중") }
+            refreshServiceNotification()
+            return@withLock
+        }
+        if (anyNamedPending(targetGame, stamp) && !routeScope(targetGame, chosenGameKey, stamp).named(target)) {
+            DropsStateRepository.log("지정 채널 확인 불가 · 일반 캠페인 방송만 선택")
+        }
         DropsStateRepository.log("채널 선택: [$gLabel] $target (후보 ${candidateCount}개)")
-        loadWatchUrl(TwitchConfig.channelUrl(target))
+        openChannel(target)
         activateChannel(target, chosenGameKey)
     }
 
@@ -1794,22 +1878,42 @@ class DropsForegroundService : LifecycleService() {
         return "$tag $channel"
     }
 
+    private fun updateUnconfirmedChannel(channel: String, reason: String) {
+        DropsStateRepository.update {
+            it.copy(currentChannel = "${formatChannelDisplay(channel, activeChannelGameKey)} (대상 확인 중)",
+                playerState = reason, perfStatsText = buildPerfSummary())
+        }
+        refreshServiceNotification()
+    }
+
     private fun activateChannel(channel: String, gameKey: String) {
         activeChannel = channel
         activeChannelGameKey = gameKey
-        lastVideoTime = -1.0
+        retriedIdentityMismatch = false
         lastVideoHeight = 160
         stallCount = 0
         isHealthyStreaming = false
-        val display = formatChannelDisplay(channel, gameKey)
-        DropsStateRepository.update {
-            it.copy(
-                currentChannel = display,
-                playerState = "연결 중 · 160p 음소거",
-                perfStatsText = buildPerfSummary()
-            )
-        }
-        refreshServiceNotification()
+        updateUnconfirmedChannel(channel, "연결 중 · 실제 재생 미확인")
+    }
+
+    private data class WatchProbe(val ticket: ChannelPlaybackVerifier.Ticket, val health: JSONObject, val observation: ChannelPlaybackVerifier.Observation)
+
+    private suspend fun captureWatchHealth(targetGame: TargetGame): WatchProbe? {
+        val view = withContext(Dispatchers.Main) { watchWebView } ?: return null
+        val ticket = playbackVerifier.ticket()
+        val health = evalWebViewJson(view, TwitchScripts.checkStreamHealthJs(targetGame.jsMode)) ?: return null
+        val nativeUrl = withContext(Dispatchers.Main) { if (view !== watchWebView) null else view.url }
+        if (view !== watchWebView || ticket != playbackVerifier.ticket()) return null
+        val obs = playbackVerifier.inspect(ticket, nativeUrl, ChannelPlaybackVerifier.Sample(
+            jsUrl = health.optString("url", ""),
+            ownerLogin = health.optString("ownerLogin", ""),
+            mediaId = health.optString("primaryMediaId", ""),
+            currentTime = health.optDouble("primaryTime", Double.NaN),
+            readyState = health.optInt("primaryReadyState", 0),
+            paused = health.optBoolean("primaryPaused", true),
+            ad = health.optBoolean("primaryAd", false)
+        ))
+        return WatchProbe(ticket, health, obs)
     }
 
     private suspend fun checkWatchHealth() = watchMutex.withLock {
@@ -1817,14 +1921,47 @@ class DropsForegroundService : LifecycleService() {
         val targetGame = prefs.targetGame
         withContext(Dispatchers.Main) {
             watchWebView?.evaluateJavascript(
-                TwitchScripts.enforceUltraLightJs(stealthThrottleRaf = !prefs.showPreview),
-                null
+                TwitchScripts.enforceUltraLightJs(stealthThrottleRaf = !prefs.showPreview), null
             )
         }
-        val health = evalWatchJson(TwitchScripts.checkStreamHealthJs(targetGame.jsMode)) ?: return@withLock
-
+        val probe = captureWatchHealth(targetGame)
+        if (activeChannel != channel) return@withLock
+        if (probe == null) {
+            isHealthyStreaming = false
+            updateUnconfirmedChannel(channel, "채널 상태 확인 중")
+            return@withLock
+        }
+        val health = probe.health
+        val observed = probe.observation
+        if (observed.state == ChannelPlaybackVerifier.State.STALE) return@withLock
+        if (observed.state == ChannelPlaybackVerifier.State.MISMATCH) {
+            isHealthyStreaming = false
+            stallCount = 0
+            DropsStateRepository.log("채널 불일치: 대상 $channel / 확인 ${observed.observedLogin ?: "미확인"}")
+            updateUnconfirmedChannel(channel, "대상 채널 재확인 중")
+            if (!retriedIdentityMismatch) {
+                retriedIdentityMismatch = true
+                openChannel(channel)
+            } else {
+                putOnCooldown(channel)
+                activeChannel = null
+            }
+            return@withLock
+        }
         if (health.optBoolean("loggedOut", false)) {
             handleLoginExpired()
+            return@withLock
+        }
+        if (!observed.confirmedChannel) {
+            isHealthyStreaming = false
+            updateUnconfirmedChannel(channel, "채널 주소 확인 중")
+            return@withLock
+        }
+        if (!observed.statusReliable) {
+            // Header not yet known or an ad is visible. Keep the legitimate route connected.
+            isHealthyStreaming = false
+            stallCount = 0
+            updateUnconfirmedChannel(channel, "실제 재생 확인 중")
             return@withLock
         }
 
@@ -1832,83 +1969,63 @@ class DropsForegroundService : LifecycleService() {
         val isTargetGame = health.optBoolean("isTargetGame", true)
         val detectedGame = health.optString("detectedGame", activeChannelGameKey)
         val playerError = health.optString("playerError", "")
-        val hasVideo = health.optBoolean("hasVideo", false)
-        val paused = health.optBoolean("paused", true)
-        val currentTime = health.optDouble("currentTime", 0.0)
-        val readyState = health.optInt("readyState", 0)
         val videoHeight = health.optInt("videoHeight", 0)
-        val chatCollapsed = health.optBoolean("chatCollapsed", true)
-        val downgraded = health.optBoolean("qualityDowngradeTriggered", false)
-
-        if (detectedGame == "eft" || detectedGame == "arena") {
-            activeChannelGameKey = detectedGame
+        lastChatCollapsed = health.optBoolean("chatCollapsed", true)
+        if (detectedGame == "eft" || detectedGame == "arena") activeChannelGameKey = detectedGame
+        val routeNow = System.currentTimeMillis()
+        if (!routeScope(targetGame, activeChannelGameKey, routeNow).allowsChannel(channel, anyNamedPending(targetGame, routeNow))) {
+            isHealthyStreaming = false
+            updateUnconfirmedChannel(channel, "지정 캠페인 대상 불일치")
+            activeChannel = null
+            return@withLock
         }
         if (videoHeight > 0) lastVideoHeight = videoHeight
-        lastChatCollapsed = chatCollapsed
-
-        if (downgraded) {
+        if (health.optBoolean("qualityDowngradeTriggered", false)) {
             DropsStateRepository.log("화질 하향: ${videoHeight}p -> 160p")
         }
-
-        if (offline) {
-            DropsStateRepository.log("방송 종료 ($channel) -> 채널 전환")
+        if (offline || !isTargetGame ||
+            (observed.state != ChannelPlaybackVerifier.State.AMBIGUOUS && playerError.isNotBlank())) {
+            DropsStateRepository.log(when {
+                offline -> "방송 종료 ($channel) -> 채널 전환"
+                !isTargetGame -> "게임 변경 ($channel) -> 채널 전환"
+                else -> "플레이어 오류 -> 채널 전환"
+            })
             putOnCooldown(channel)
             activeChannel = null
             isHealthyStreaming = false
             return@withLock
         }
 
-        if (!isTargetGame) {
-            DropsStateRepository.log("게임 변경 ($channel) -> 채널 전환")
-            putOnCooldown(channel)
-            activeChannel = null
-            isHealthyStreaming = false
-            return@withLock
-        }
-
-        if (playerError.isNotBlank()) {
-            DropsStateRepository.log("플레이어 오류 -> 채널 전환")
-            putOnCooldown(channel)
-            activeChannel = null
-            isHealthyStreaming = false
-            return@withLock
-        }
-
-        val progressed = hasVideo && readyState >= 2 && !paused &&
-            (lastVideoTime < 0 || abs(currentTime - lastVideoTime) > 0.2)
-
-        val display = formatChannelDisplay(channel, activeChannelGameKey)
-        if (progressed) {
-            lastVideoTime = currentTime
-            stallCount = 0
-            if (firstHealthyStreamAtMs == 0L) {
-                firstHealthyStreamAtMs = System.currentTimeMillis()
+        when (observed.state) {
+            ChannelPlaybackVerifier.State.PLAYING -> {
+                stallCount = 0
+                retriedIdentityMismatch = false
+                if (firstHealthyStreamAtMs == 0L) firstHealthyStreamAtMs = System.currentTimeMillis()
+                if (!isHealthyStreaming) DropsStateRepository.log("실제 채널·재생 확인: $channel")
+                isHealthyStreaming = true
+                DropsStateRepository.update {
+                    it.copy(currentChannel = formatChannelDisplay(channel, activeChannelGameKey),
+                        playerState = "정상 시청 중 · ${lastVideoHeight}p 음소거" + routeEligibilityLabel(channel, activeChannelGameKey),
+                        perfStatsText = buildPerfSummary())
+                }
+                refreshServiceNotification()
             }
-            isHealthyStreaming = true
-            DropsStateRepository.update {
-                it.copy(
-                    currentChannel = display,
-                    playerState = "정상 시청 중 · ${lastVideoHeight}p 음소거",
-                    perfStatsText = buildPerfSummary()
-                )
+            ChannelPlaybackVerifier.State.STALLED -> {
+                isHealthyStreaming = false
+                stallCount += 1
+                updateUnconfirmedChannel(channel, "재생 확인 중 ($stallCount/3)")
+                if (stallCount >= 3) {
+                    DropsStateRepository.log("영상 정체 ($channel) -> 채널 전환")
+                    putOnCooldown(channel)
+                    activeChannel = null
+                }
             }
-            refreshServiceNotification()
-        } else {
-            stallCount += 1
-            lastVideoTime = currentTime
-            isHealthyStreaming = false
-            DropsStateRepository.update {
-                it.copy(
-                    currentChannel = display,
-                    playerState = "재생 확인 중 ($stallCount/3)",
-                    perfStatsText = buildPerfSummary()
-                )
-            }
-            refreshServiceNotification()
-            if (stallCount >= 3) {
-                DropsStateRepository.log("영상 정체 ($channel) -> 채널 전환")
-                putOnCooldown(channel)
-                activeChannel = null
+            else -> {
+                // Unknown/ads/iframes and first samples aren't confirmed playback, but ambiguity
+                // should not interrupt legitimate viewing or force a switch.
+                isHealthyStreaming = false
+                stallCount = 0
+                updateUnconfirmedChannel(channel, "실제 재생 확인 중")
             }
         }
     }
@@ -2718,8 +2835,17 @@ class DropsForegroundService : LifecycleService() {
         return true
     }
 
+    private suspend fun openChannel(login: String) {
+        withContext(Dispatchers.Main) {
+            playbackVerifier.begin(login)
+            watchWebView?.loadUrl(TwitchConfig.channelUrl(login))
+        }
+    }
+
     private suspend fun loadWatchUrl(url: String) {
         withContext(Dispatchers.Main) {
+            playbackVerifier.begin(null)
+            isHealthyStreaming = false
             watchWebView?.loadUrl(url)
         }
     }

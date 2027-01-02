@@ -105,6 +105,30 @@ internal object CampaignRouting {
         return expected.size == active.size && expected.sum() > visibleTotal
     }
 
+    /** Eligibility evidence, not earned progress. A named route and an open campaign are distinct. */
+    data class PlaybackScope(val namedLogins: Set<String>, val namedPending: Boolean, val independentGeneral: Boolean) {
+        fun named(login: String): Boolean = login.lowercase(Locale.ROOT) in namedLogins
+        fun allowsGeneralFallback(anyNamedPending: Boolean): Boolean = !anyNamedPending || independentGeneral
+        fun allowsChannel(login: String, anyNamedPending: Boolean): Boolean =
+            named(login) || allowsGeneralFallback(anyNamedPending)
+    }
+
+    fun playbackScope(campaigns: List<GqlDropCampaign>, target: TargetGame, now: Long,
+                      gameKey: String, rules: List<ParticipantRule>): PlaybackScope {
+        if (!matches(gameKey, target)) return PlaybackScope(emptySet(), false, false)
+        val pending = active(campaigns, target, now).filter { it.gameKey == gameKey && it.watchProgress != WatchProgress.COMPLETE }
+        val named = preferredChannels(campaigns, target, now, gameKey, rules = rules).toSet()
+        val explicitNamed = named.isNotEmpty() || pending.any { it.channelAccess == ChannelAccess.RESTRICTED }
+        val openKnown = pending.any { it.channelAccess == ChannelAccess.ALL }
+        val completedOpen = active(campaigns, target, now).any {
+            it.gameKey == gameKey && it.channelAccess == ChannelAccess.ALL && it.watchProgress == WatchProgress.COMPLETE
+        }
+        // A page's explicit unrestricted instruction is independent evidence unless already explained
+        // by a completed open campaign. Unknown access is never promoted to unrestricted.
+        val openPage = !completedOpen && rules.any { it.gameKey == gameKey && it.unrestricted }
+        return PlaybackScope(named, explicitNamed, openKnown || openPage)
+    }
+
     fun preferredChannels(
         campaigns: List<GqlDropCampaign>, target: TargetGame, now: Long,
         gameKey: String, userPreference: List<String> = emptyList(), rules: List<ParticipantRule> = emptyList()
