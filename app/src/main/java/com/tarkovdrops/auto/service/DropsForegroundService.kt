@@ -39,6 +39,7 @@ import com.tarkovdrops.auto.data.TargetGame
 import com.tarkovdrops.auto.ui.MainActivity
 import com.tarkovdrops.auto.webview.BackgroundWebView
 import com.tarkovdrops.auto.webview.CampaignRouting
+import com.tarkovdrops.auto.webview.ChannelAccess
 import com.tarkovdrops.auto.webview.ChannelPlaybackVerifier
 import com.tarkovdrops.auto.webview.GqlDropCampaign
 import com.tarkovdrops.auto.webview.ParticipantRule
@@ -150,6 +151,8 @@ class DropsForegroundService : LifecycleService() {
     @Volatile private var routingPageAt = 0L
     @Volatile private var routingPageComplete = false
     @Volatile private var lastRoutingRefreshAttempt = 0L
+    @Volatile private var lastInventoryRouteRecoveryAt = 0L
+    @Volatile private var verifiedInventoryRouteLabels: Map<String, Boolean> = emptyMap()
     @Volatile private var lastNoRouteLogAt = 0L
     @Volatile private var lastNoRouteReason = ""
     @Volatile private var quickRouteRetryUsed = false
@@ -559,9 +562,9 @@ class DropsForegroundService : LifecycleService() {
                     ensureOverlayContainer()
                     createManagedWebView(
                         isWatchView = false,
-                        useResourceBlocker = true
+                        useResourceBlocker = false
                     ).apply {
-                        setStealthImageBlocking(true)
+                        setStealthImageBlocking(false)
                         alpha = if (prefs.showPreview) 0.01f else 0.5f
                         overlayContainer?.addView(
                             this,
@@ -630,10 +633,7 @@ class DropsForegroundService : LifecycleService() {
                 if (result == null || needParticipantPage || !gqlRes.ok) {
                     // Stage 2 (Fallback): Check /drops/campaigns directly (catches brand-new campaigns with few live streamers
                     // and expands matching Tarkov/Arena accordions for exact schedule dates).
-                    withContext(Dispatchers.Main) {
-                        tempWebView.loadUrl(TwitchConfig.TWITCH_CAMPAIGNS_URL)
-                    }
-                    result = scanCampaignPageAll(tempWebView, targetGame)
+                    result = if (loadCampaignDiscoveryPage(tempWebView)) scanCampaignPageAll(tempWebView, targetGame) else null
                     // Keep directory activity AND page metadata, even if the page is only partially loaded.
                     result = CampaignRouting.mergePageCheck(directoryResult, result)
                 }
@@ -660,10 +660,14 @@ class DropsForegroundService : LifecycleService() {
         val page = result
         if (page != null && !page.optBoolean("loggedOut", false)) {
             val pageCampaigns = TwitchGqlClient.parsePageCampaigns(page.optJSONArray("gqlCampaigns"), targetGame, System.currentTimeMillis())
-            val pageRules = CampaignRouting.parseRules(page.optJSONArray("participantRules"), targetGame)
-            rememberRouting(CampaignRouting.merge(gqlRes.campaigns, pageCampaigns), pageRules, targetGame,
-                page.optBoolean("routingScanComplete", false))
-            val pendingGames = CampaignRouting.pendingPageGames(CampaignRouting.merge(gqlRes.campaigns,pageCampaigns), targetGame,
+            var pageRules = CampaignRouting.parseRules(page.optJSONArray("participantRules"), targetGame)
+            var mergedCampaigns=CampaignRouting.merge(gqlRes.campaigns,pageCampaigns)
+            if(!page.optBoolean("routingScanComplete",false)&&pageRules.none{!it.unrestricted}) {
+                val recovery=discoverInventoryRoutes(targetGame,mergedCampaigns)
+                mergedCampaigns=recovery.campaigns;pageRules=pageRules+recovery.rules
+            }
+            rememberRouting(mergedCampaigns, pageRules, targetGame, page.optBoolean("routingScanComplete", false))
+            val pendingGames = CampaignRouting.pendingPageGames(mergedCampaigns, targetGame,
                 System.currentTimeMillis(),pageRules,recentInventoryCompleted(System.currentTimeMillis()))
             for (game in listOf("eft","arena")) if (game !in pendingGames) {
                 page.put(game + "Active",false);page.put(game + "Title","")
@@ -672,7 +676,13 @@ class DropsForegroundService : LifecycleService() {
             if (pendingGames.isEmpty()) page.put("endTimeTexts",org.json.JSONArray())
 
         } else {
-            rememberRouting(gqlRes.campaigns, emptyList(), targetGame, false)
+            val recovery=if(page?.optBoolean("loggedOut",false)==true) InventoryRouteRecovery(gqlRes.campaigns,emptyList()) else discoverInventoryRoutes(targetGame,gqlRes.campaigns)
+            rememberRouting(recovery.campaigns,recovery.rules,targetGame,false)
+            if(recovery.rules.isNotEmpty()) {
+                val games=recovery.rules.map{it.gameKey}.toSet()
+                result=JSONObject().put("active",true).put("eftActive","eft" in games).put("arenaActive","arena" in games)
+                    .put("eftTitle",if("eft" in games) "확인된 인벤토리 캠페인" else "").put("arenaTitle",if("arena" in games) "확인된 인벤토리 캠페인" else "")
+            }
         }
         val res = CampaignRouting.mergePageCheck(directResult, result)
         if (res == null) {
@@ -1376,9 +1386,20 @@ class DropsForegroundService : LifecycleService() {
                             TwitchScripts.enforceUltraLightJs(stealthThrottleRaf = !prefs.showPreview),
                             null
                         )
-                    } else if (!isWatchView && isTwitchHost(url) && url?.contains("/drops/campaigns") == true) {
+                    } else if (!isWatchView && isTwitchHost(url) && (url?.contains("/drops/campaigns") == true || url?.contains("/drops/inventory") == true)) {
                         view?.evaluateJavascript(TwitchScripts.INSTALL_CAMPAIGN_GQL_TAP_JS, null)
                     }
+                }
+
+                override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: android.webkit.WebResourceError?) {
+                    super.onReceivedError(view,request,error)
+                    if (!isWatchView && request?.isForMainFrame == true && request.url.path?.startsWith("/drops/campaigns") == true)
+                        DropsStateRepository.log("캠페인 페이지 로드 오류 ${error?.errorCode ?: 0}")
+                }
+                override fun onReceivedHttpError(view: WebView?, request: WebResourceRequest?, errorResponse: WebResourceResponse?) {
+                    super.onReceivedHttpError(view,request,errorResponse)
+                    if (!isWatchView && request?.isForMainFrame == true && request.url.path?.startsWith("/drops/campaigns") == true)
+                        DropsStateRepository.log("캠페인 페이지 HTTP ${errorResponse?.statusCode ?: 0}")
                 }
 
                 override fun onPageCommitVisible(view: WebView?, url: String?) {
@@ -1398,7 +1419,7 @@ class DropsForegroundService : LifecycleService() {
                             TwitchScripts.enforceUltraLightJs(stealthThrottleRaf = !prefs.showPreview),
                             null
                         )
-                    } else if (!isWatchView && isTwitchHost(url) && url?.contains("/drops/campaigns") == true) {
+                    } else if (!isWatchView && isTwitchHost(url) && (url?.contains("/drops/campaigns") == true || url?.contains("/drops/inventory") == true)) {
                         view?.evaluateJavascript(TwitchScripts.INSTALL_CAMPAIGN_GQL_TAP_JS, null)
                     }
                 }
@@ -1454,8 +1475,8 @@ class DropsForegroundService : LifecycleService() {
     }
 
     private fun resolveOverlayMode(): OverlayMode = when {
-        currentMode == ServiceMode.WATCHING && prefs.showPreview -> OverlayMode.PREVIEW
         isScanningDom -> OverlayMode.STEALTH_SCAN
+        currentMode == ServiceMode.WATCHING && prefs.showPreview -> OverlayMode.PREVIEW
         else -> OverlayMode.STEALTH_WATCH
     }
 
@@ -1683,7 +1704,13 @@ class DropsForegroundService : LifecycleService() {
     @Synchronized
     private fun pageRulesAt(now: Long): List<ParticipantRule> {
         val done = recentInventoryCompleted(now)
-        return CampaignRouting.freshPageRules(routingPageSeen, now).filterNot { it.campaignId in done }
+        val manual=prefs.preferredStreamersList().map { it.lowercase(Locale.ROOT) }.toSet()
+        return CampaignRouting.freshPageRules(routingPageSeen, now).filterNot { it.campaignId in done }.mapNotNull { rule ->
+            if (!rule.scopeKey.contains("inventory-verified:")) rule else {
+                val names=rule.logins.filter { verifiedInventoryRouteLabels[it]==true || (verifiedInventoryRouteLabels[it]==false && it in manual) }
+                if(names.isEmpty()) null else rule.copy(logins=names)
+            }
+        }
     }
 
     @Synchronized
@@ -1753,12 +1780,78 @@ class DropsForegroundService : LifecycleService() {
         val target = prefs.targetGame
         val scope = routeScope(target, game, now)
         return when {
+            scope.named(channel) && verifiedInventoryRouteLabels[channel.lowercase(Locale.ROOT)]==true -> " · 인벤토리 캠페인 전체 대상 확인"
+            scope.named(channel) && verifiedInventoryRouteLabels[channel.lowercase(Locale.ROOT)]==false -> " · 사용자 지정 참여 확인 (전체 겹침 미확인)"
             scope.confirmedNamed(channel) -> " · 지정 캠페인 참여 대상"
             scope.named(channel) -> " · 표시된 지정 채널 (캠페인 확인 중)"
             anyNamedPending(target, now) && scope.independentGeneral -> " · 일반 캠페인만 (지정 대상 아님)"
             !scope.independentGeneral -> " · 캠페인 확인 중"
             else -> ""
         }
+    }
+
+    private data class InventoryRouteRecovery(val campaigns: List<GqlDropCampaign>, val rules: List<ParticipantRule>)
+
+    /** Passive inventory lookup is separate from the existing claim path. No reward action is performed. */
+    private suspend fun discoverInventoryRoutes(target: TargetGame, existing: List<GqlDropCampaign>): InventoryRouteRecovery {
+        val stamp=System.currentTimeMillis()
+        if (stamp-lastInventoryRouteRecoveryAt < 60_000L) return InventoryRouteRecovery(existing,emptyList())
+        lastInventoryRouteRecoveryAt=stamp
+        var inventory: JSONObject?=null
+        withScanViewport {
+            var wv: BackgroundWebView?=null
+            try {
+                wv=withContext(Dispatchers.Main.immediate) {
+                    createManagedWebView(isWatchView=false,useResourceBlocker=true).apply {
+                        setStealthImageBlocking(true)
+                        alpha=0.5f
+                        overlayContainer?.addView(this,0,FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.MATCH_PARENT))
+                    }
+                }
+                val view=wv ?: return@withScanViewport
+                for (step in 0 until 20) {
+                    if(withContext(Dispatchers.Main.immediate){view.isAttachedToWindow&&view.width>0&&view.height>0})break
+                    delay(100L)
+                }
+                val attached=withContext(Dispatchers.Main.immediate){view.isAttachedToWindow&&view.width>0&&view.height>0}
+                if(attached) {
+                    withContext(Dispatchers.Main.immediate){view.loadUrl(TwitchConfig.TWITCH_INVENTORY_URL)}
+                    val js=TwitchScripts.scanInventoryJs(target.jsMode)
+                    inventory=withTimeoutOrNull(12_000L) {
+                        pollUntilReady(initialDelayMs=3000L,stepMs=1100L,maxAttempts=5) {
+                            val r=evalWebViewJson(view,js)
+                            val ready=r?.optBoolean("loggedOut",false)==true || (r?.optBoolean("pageLoaded",false)==true&&r.optBoolean("targetFound",false)&&r.optInt("inProgressDropCount",0)>0)
+                            r to ready
+                        }
+                    }
+                }
+            } finally { withContext(NonCancellable+Dispatchers.Main.immediate) { wv?.let { try {it.stopLoading();it.loadUrl("about:blank");overlayContainer?.removeView(it);it.destroy()} catch(_:Exception){} } } }
+        }
+        val pending=CampaignRouting.pendingInventory(inventory,target)
+        val ids=pending.idsByGame.values.flatten().toSet()
+        var campaigns=CampaignRouting.merge(existing,TwitchGqlClient.parsePageCampaigns(inventory?.optJSONArray("gqlCampaigns"),target,System.currentTimeMillis()))
+        val manual=prefs.preferredStreamersList().map { it.lowercase(Locale.ROOT) }.toSet()
+        if((pending.complete && ids.any { id -> campaigns.none { it.id==id && it.hasWatchableDrops } }) || manual.isNotEmpty()) {
+            val fetched=TwitchGqlClient.fetchDropsCampaigns(target,extraLogins=manual.toList(),requiredCampaignIds=ids)
+            campaigns=CampaignRouting.merge(campaigns,fetched.campaigns)
+        }
+        val dynamic=if(pending.complete) campaigns.filter { it.id in ids && it.channelAccess==ChannelAccess.RESTRICTED }.flatMap { it.allowedChannelLogins } else emptyList()
+        val candidates=(manual.toList()+dynamic).distinct()
+        DropsStateRepository.log("인벤토리 경로 확인: 진행 ${pending.progressCount}, 정확 ID ${ids.size}, 전체 확인 ${pending.complete}, 검증 후보 ${candidates.size}")
+        if(candidates.isEmpty())return InventoryRouteRecovery(campaigns,emptyList())
+        val verified=TwitchGqlClient.verifyInventoryRoutes(target,pending,candidates,manual)
+        if(prefs.targetGame!=target)return InventoryRouteRecovery(existing,emptyList())
+        val labels=verified.associate { it.login to it.completeCoverage }
+        verifiedInventoryRouteLabels=labels
+        val rules=mutableListOf<ParticipantRule>()
+        for(route in verified) {
+            campaigns=CampaignRouting.merge(campaigns,route.campaigns)
+            for(c in route.campaigns)rules.add(ParticipantRule(route.game,listOf(route.login),false,c.id,"inventory-verified:${c.id}",true,true))
+        }
+        // Same campaign may have several independently verified logins; group by exact ID, not game/title.
+        val combined=rules.groupBy { it.gameKey to it.campaignId }.values.map { xs -> xs.first().copy(logins=xs.flatMap { it.logins }.distinct()) }
+        DropsStateRepository.log("인벤토리 경로 검증: 일치 ${verified.size}, 전체 겹침 ${verified.count{it.completeCoverage}}, 사용자 지정 일부 ${verified.count{!it.completeCoverage}}")
+        return InventoryRouteRecovery(campaigns,combined)
     }
 
     private suspend fun refreshCampaignRouting(target: TargetGame, prefetched: GqlCampaignFetchResult? = null) {
@@ -1788,15 +1881,14 @@ class DropsForegroundService : LifecycleService() {
                 try {
                     wv = withContext(Dispatchers.Main) {
                         ensureOverlayContainer()
-                        createManagedWebView(isWatchView = false, useResourceBlocker = true).apply {
-                            setStealthImageBlocking(true)
+                        createManagedWebView(isWatchView = false, useResourceBlocker = false).apply {
+                            setStealthImageBlocking(false)
                             alpha = if (prefs.showPreview) 0.01f else 0.5f
                             overlayContainer?.addView(this, 0, FrameLayout.LayoutParams(
                                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-                            loadUrl(TwitchConfig.TWITCH_CAMPAIGNS_URL)
                         }
                     }
-                    val pageResult = scanCampaignPageAll(wv, target)
+                    val pageResult = if (loadCampaignDiscoveryPage(wv)) scanCampaignPageAll(wv, target) else null
                     if (pageResult != null && !pageResult.optBoolean("loggedOut", false)) {
                         campaigns = CampaignRouting.merge(campaigns,
                             TwitchGqlClient.parsePageCampaigns(pageResult.optJSONArray("gqlCampaigns"), target, System.currentTimeMillis()))
@@ -1814,6 +1906,10 @@ class DropsForegroundService : LifecycleService() {
             }
         }
         if (prefs.targetGame != target) return
+        if(!pageComplete && rules.orEmpty().none{!it.unrestricted}) {
+            val recovery=discoverInventoryRoutes(target,campaigns)
+            campaigns=recovery.campaigns;rules=rules.orEmpty()+recovery.rules
+        }
         rememberRouting(campaigns, rules.orEmpty(), target, pageComplete)
         if (!fetch.ok && campaigns.isEmpty() && rules.isNullOrEmpty()) return
         val now = System.currentTimeMillis()
@@ -1976,8 +2072,8 @@ class DropsForegroundService : LifecycleService() {
 
     private suspend fun <T> withScanViewport(block: suspend () -> T): T {
         scanViewportRefCount.incrementAndGet()
-        withContext(Dispatchers.Main.immediate) { applyOverlayMode() }
         return try {
+            withContext(Dispatchers.Main.immediate) { ensureOverlayContainer(); applyOverlayMode() }
             block()
         } finally {
             scanViewportRefCount.decrementAndGet()
@@ -2003,6 +2099,23 @@ class DropsForegroundService : LifecycleService() {
 
     // Reuse the existing page/DOM scanner. Never stop just because the first
     // matching campaign is active: other cards can be farther down the page.
+    private suspend fun loadCampaignDiscoveryPage(wv: BackgroundWebView): Boolean {
+        repeat(20) {
+            val ready = withContext(Dispatchers.Main.immediate) {
+                applyOverlayMode()
+                wv.isAttachedToWindow && wv.width > 0 && wv.height > 0
+            }
+            if (ready) {
+                withContext(Dispatchers.Main.immediate) { wv.setStealthImageBlocking(false); wv.loadUrl(TwitchConfig.TWITCH_CAMPAIGNS_URL) }
+                return true
+            }
+            delay(100L)
+        }
+        val layout = withContext(Dispatchers.Main.immediate) { "${wv.isAttachedToWindow}/${wv.width}x${wv.height}" }
+        DropsStateRepository.log("캠페인 페이지 뷰 연결/크기 미확인: $layout")
+        return false
+    }
+
     private suspend fun scanCampaignPageAll(wv: BackgroundWebView?, target: TargetGame): JSONObject? {
         val expand = TwitchScripts.checkTarkovCampaignJs(target.jsMode, expandMatching = true)
         val inspect = TwitchScripts.checkTarkovCampaignJs(target.jsMode, expandMatching = false)
@@ -2021,6 +2134,12 @@ class DropsForegroundService : LifecycleService() {
                     (r?.optInt("totalCampaigns", 0) ?: 0) > 0 || (r?.optJSONArray("participantRules")?.length() ?: 0) > 0)
             }
             if (result?.optBoolean("loggedOut", false) == true) return@withTimeoutOrNull true
+            if (wv != null && CampaignRouting.isEmptyLoadedPage(result)) {
+                DropsStateRepository.log("캠페인 페이지 빈 문서 · 한 번 다시 로드")
+                withContext(Dispatchers.Main.immediate) { wv.reload() }
+                delay(1800L)
+                result = evalWebViewJson(wv, expand) ?: result
+            }
             for (step in 0 until 24) {
                 val state = evalWebViewJson(wv, TwitchScripts.SCROLL_CAMPAIGN_PAGE_STEP_JS)
                 steps++
@@ -2050,9 +2169,10 @@ class DropsForegroundService : LifecycleService() {
             val verified = CampaignRouting.scanCanComplete(completed, exactPage, page.optBoolean("loggedOut", false),
                 page.optBoolean("participantScopeUnresolved", false) || page.optInt("targetCollapsedCount",0)>0, page.optBoolean("scanError", false), rows.size, page.optInt("domNonWatchCount", 0))
             page.put("routingScanComplete", verified)
+            val nativeLayout=withContext(Dispatchers.Main.immediate) { if(wv==null) "null" else "${wv.isAttachedToWindow}/${wv.width}x${wv.height}" }
             page.put("routingTraversalComplete", completed && exactPage && !page.optBoolean("loggedOut", false) &&
                 !page.optBoolean("participantScopeUnresolved", false) && !page.optBoolean("scanError", false) && page.optInt("targetCollapsedCount",0)==0)
-            DropsStateRepository.log("캠페인 페이지 ${if (verified) "완료" else "부분"}: 제목 ${page.optInt("participantHeadingCount")}, 지정 ${rows.count { !it.unrestricted }}, 일반 ${rows.count { it.unrestricted }}, 비시청 ${page.optInt("domNonWatchCount")}, 접힘 ${page.optInt("targetCollapsedCount")}, 미확인 ${page.optBoolean("participantScopeUnresolved")}, GQL 시청/미확인/비시청 ${page.optInt("gqlWatchableCount")}/${page.optInt("gqlUnknownCount")}/${page.optInt("gqlNonWatchableCount")}, 스크롤 $steps/$scrollContainers, 하단 $lastBottom, 정착 $bottomChecks, 탐색완료 $completed, 주소확인 $exactPage, 오류 ${page.optBoolean("scanError")}")
+            DropsStateRepository.log("캠페인 페이지 ${if (verified) "완료" else "부분"}: 제목 ${page.optInt("participantHeadingCount")}, 지정 ${rows.count { !it.unrestricted }}, 일반 ${rows.count { it.unrestricted }}, 비시청 ${page.optInt("domNonWatchCount")}, 접힘 ${page.optInt("targetCollapsedCount")}, 미확인 ${page.optBoolean("participantScopeUnresolved")}, GQL 시청/미확인/비시청 ${page.optInt("gqlWatchableCount")}/${page.optInt("gqlUnknownCount")}/${page.optInt("gqlNonWatchableCount")}, 스크롤 $steps/$scrollContainers, 하단 $lastBottom, 정착 $bottomChecks, 탐색완료 $completed, 주소확인 $exactPage, 오류 ${page.optBoolean("scanError")}, 뷰 $nativeLayout, 문서 ${page.optString("readyState")}, 본문 ${page.optInt("bodyTextLength")}/${page.optInt("mainTextLength")}, JS ${page.optInt("scriptCount")}, 화면 ${page.optInt("viewportWidth")}x${page.optInt("viewportHeight")}")
         } ?: DropsStateRepository.log("캠페인 페이지 응답 없음 · 재검색 대기")
         return result
     }

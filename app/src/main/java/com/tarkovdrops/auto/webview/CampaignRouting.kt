@@ -256,6 +256,29 @@ internal object CampaignRouting {
         !retainCurrentNamedEvidence && candidates.isNotEmpty() && current != candidates.first() &&
             (current !in candidates || previousEligible.firstOrNull() != candidates.first())
 
+    data class PendingInventory(val idsByGame: Map<String, Set<String>>, val complete: Boolean, val progressCount: Int)
+    fun pendingInventory(page: JSONObject?, target: TargetGame): PendingInventory {
+        if (page==null || page.optBoolean("loggedOut",false)) return PendingInventory(emptyMap(),false,0)
+        val ids=linkedMapOf<String,MutableSet<String>>()
+        val arr=page.optJSONArray("pendingCampaignIds")
+        if(arr!=null) for(i in 0 until arr.length()) {
+            val row=arr.optJSONObject(i)?:continue
+            val game=row.optString("gameKey");val id=row.optString("id")
+            if(matches(game,target)&&id.matches(Regex("[a-zA-Z0-9_-]{1,128}"))) ids.getOrPut(game){linkedSetOf()}.add(id)
+        }
+        val progress=page.optInt("inProgressDropCount",0)
+        val complete=page.optBoolean("pageLoaded",false)&&page.optBoolean("targetFound",false)&&progress>0&&ids.isNotEmpty()&&page.optInt("unresolvedPendingCampaigns",-1)==0
+        return PendingInventory(ids,complete,progress)
+    }
+
+    fun coversExactPending(campaigns: List<GqlDropCampaign>, game: String, ids: Set<String>, now: Long): Boolean =
+        ids.isNotEmpty() && ids.all { id -> campaigns.any { it.id==id && it.gameKey==game && it.isActiveAt(now) &&
+            it.hasWatchableDrops && it.watchProgress!=WatchProgress.COMPLETE } }
+
+    fun isEmptyLoadedPage(page: JSONObject?): Boolean = page != null && page.optString("readyState") == "complete" &&
+        !page.optBoolean("loggedOut",false) && page.optInt("mainTextLength",-1) in 0..34 &&
+        (page.optJSONArray("participantRules")?.length() ?: 0)==0 && (page.optJSONArray("gqlCampaigns")?.length() ?: 0)==0
+
     fun settledScanStep(containers: Int, bottom: Boolean, observed: Boolean, expanded: Boolean, rowCount: Int): Boolean =
         observed && !expanded && ((containers > 0 && bottom) || (containers == 0 && rowCount > 0))
 

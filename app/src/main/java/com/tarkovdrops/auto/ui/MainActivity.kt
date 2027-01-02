@@ -789,6 +789,7 @@ class MainActivity : AppCompatActivity() {
             var loggedOut = false
             var gqlDiag = ""
             var gqlOk = false
+            var pageScanComplete = false
 
             try {
                 // Stage 1 (Instant, ~0.1~0.3s, zero WebView): Direct official Twitch GQL query
@@ -845,7 +846,7 @@ class MainActivity : AppCompatActivity() {
                     try {
                         tempWv = withContext(Dispatchers.Main) {
                             BackgroundWebView(this@MainActivity).apply {
-                                setStealthImageBlocking(true)
+                                setStealthImageBlocking(false)
                                 setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
                                 isClickable = false
                                 isFocusable = false
@@ -875,11 +876,10 @@ class MainActivity : AppCompatActivity() {
                                         }
                                     }
 
-                                    override fun shouldInterceptRequest(
-                                        view: WebView?,
-                                        request: WebResourceRequest?
-                                    ): WebResourceResponse? =
-                                        ResourceBlocker.shouldBlock(request, allowPreviewImages = false)
+                                    override fun onPageFinished(view: WebView?, url: String?) {
+                                        super.onPageFinished(view,url)
+                                        if (TwitchConfig.isTwitchHost(url)) view?.evaluateJavascript(TwitchScripts.INSTALL_CAMPAIGN_GQL_TAP_JS,null)
+                                    }
                                 }
                                 // Behind opaque NestedScrollView so touches/scrolling never freeze
                                 rootView.addView(this, 0, FrameLayout.LayoutParams(1080, 1920))
@@ -950,6 +950,7 @@ class MainActivity : AppCompatActivity() {
                         delay(2_800L)
                         val campJs = TwitchScripts.checkTarkovCampaignJs(targetMode, expandMatching = true)
                         var bottomChecks = 0
+                        var lastPage: JSONObject? = null
                         for (step in 0 until 24) {
                             val r = evalJson(tempWv, campJs)
                             if (r?.optBoolean("loggedOut", false) == true) {
@@ -957,6 +958,7 @@ class MainActivity : AppCompatActivity() {
                                 break
                             }
                             absorbCampaignJson(r)
+                            lastPage=r ?: lastPage
                             if (r?.optBoolean("expandedJustNow", false) == true) {
                                 delay(1_200L)
                                 val rExp = evalJson(
@@ -974,7 +976,12 @@ class MainActivity : AppCompatActivity() {
                                 r?.optBoolean("expandedJustNow", true) != false, r?.optJSONArray("participantRules")?.length() ?: 0)
                             bottomChecks = if (settled) bottomChecks + 1 else 0
                             if (bottomChecks >= 2) break
-                            delay(900L)
+                            delay(600L)
+                        }
+                        lastPage?.let { page ->
+                            val rows=CampaignRouting.parseRules(page.optJSONArray("participantRules"),targetGame)
+                            pageScanComplete=CampaignRouting.scanCanComplete(bottomChecks>=2,page.optString("url").startsWith(TwitchConfig.TWITCH_CAMPAIGNS_URL),
+                                page.optBoolean("loggedOut"),page.optBoolean("participantScopeUnresolved")||page.optInt("targetCollapsedCount")>0,page.optBoolean("scanError"),rows.size,page.optInt("domNonWatchCount"))
                         }
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e
@@ -1024,7 +1031,7 @@ class MainActivity : AppCompatActivity() {
                 if (watchableDates.isNotEmpty()) watchableDates else foundDates
             )
             if (earliestEnd != null || campaignSummaries.isNotEmpty() || participantRuleSummary.isNotEmpty()) {
-                if (earliestEnd != null) {
+                if (earliestEnd != null && pageScanComplete) {
                     prefs.knownCampaignEndMs = earliestEnd
                 }
                 val endStr = if (earliestEnd != null) {
@@ -1039,6 +1046,7 @@ class MainActivity : AppCompatActivity() {
                 refreshAutoWakeUi()
 
                 val msg = buildString {
+                    if(!pageScanComplete) append("캠페인 목록 일부만 확인됨 · 전체/지정 방송 및 종료 시각 미확인\n")
                     if (earliestEnd != null) {
                         append("가장 가까운 종료 시각: $endStr\n")
                     }
@@ -1056,7 +1064,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }.trim()
                 MaterialAlertDialogBuilder(this@MainActivity)
-                    .setTitle("드롭스 일정 확인 완료")
+                    .setTitle(if(pageScanComplete) "드롭스 일정 확인 완료" else "드롭스 일정 일부 확인")
                     .setMessage(msg)
                     .setPositiveButton("확인", null)
                     .show()

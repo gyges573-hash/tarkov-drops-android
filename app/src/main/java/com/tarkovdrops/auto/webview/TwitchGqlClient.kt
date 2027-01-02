@@ -97,7 +97,8 @@ object TwitchGqlClient {
         targetGame: TargetGame,
         oauthToken: String? = TwitchConfig.authToken(),
         extraLogins: List<String> = emptyList(),
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        requiredCampaignIds: Set<String> = emptySet()
     ): GqlCampaignFetchResult = withContext(Dispatchers.IO) {
         val diagNotes = mutableListOf<String>()
         val combined = linkedMapOf<String, GqlDropCampaign>()
@@ -136,7 +137,7 @@ object TwitchGqlClient {
                     dashboardOk = true
                     dashboardTotal = parsed.totalCampaignsOnTwitch
                     for (c in parsed.campaigns) combined[c.id] = c
-                    if (combined.isNotEmpty()) {
+                    if (combined.isNotEmpty() && requiredCampaignIds.all { it in combined }) {
                         return@withContext parsed.copy(diagnostic = "dashboard(${parsed.totalCampaignsOnTwitch})")
                     }
                 } else {
@@ -193,9 +194,9 @@ object TwitchGqlClient {
                     if (parsed.ok) {
                         anyAvailableDropsOk = true
                         for (c in parsed.campaigns) {
-                            combined[c.id] = c
+                            combined[c.id] = combined[c.id]?.let { mergeCampaign(it,c) } ?: c
                         }
-                        if (combined.isNotEmpty()) break
+                        if (combined.isNotEmpty() && requiredCampaignIds.all { it in combined }) break
                     }
                 } else {
                     diagNotes.add("avail(${if (tok != null) "auth" else "anon"}):http$code2")
@@ -231,6 +232,62 @@ object TwitchGqlClient {
             ok = false,
             diagnostic = diagNotes.joinToString(",").ifBlank { "network" }
         )
+    }
+
+    internal data class VerifiedInventoryRoute(val login: String, val game: String, val campaigns: List<GqlDropCampaign>, val completeCoverage: Boolean)
+    internal suspend fun verifyInventoryRoutes(target: TargetGame, pending: CampaignRouting.PendingInventory,
+                                               candidates: List<String>, manualLogins: Set<String>): List<VerifiedInventoryRoute> = withContext(Dispatchers.IO) {
+        val token=TwitchConfig.authToken()?.takeIf { it.isNotBlank() }?:return@withContext emptyList()
+        val result=mutableListOf<VerifiedInventoryRoute>()
+        val manualFallback=mutableListOf<VerifiedInventoryRoute>()
+        for (login in candidates.map { it.trim().lowercase(Locale.ROOT) }.filter { it.matches(Regex("[a-z0-9_]{2,30}")) }.distinct().take(6)) {
+            val live=fetchLiveTargetChannelIds(listOf(login),target).singleOrNull()?:continue
+            val ids=pending.idsByGame[live.second].orEmpty()
+            if((!pending.complete || ids.isEmpty()) && login !in manualLogins) continue
+            val body=JSONArray().put(JSONObject().put("operationName","DropsHighlightService_AvailableDrops")
+                .put("variables",JSONObject().put("channelID",live.first)).put("extensions",JSONObject().put("persistedQuery",
+                    JSONObject().put("version",1).put("sha256Hash",AVAILABLE_DROPS_HASH)))).toString()
+            val (status,raw)=postGql(body,token)
+            if(status !in 200..299 || raw==null)continue
+            val stamp=System.currentTimeMillis()
+            val exact=if(pending.complete && ids.isNotEmpty()) verifiedCampaignResponse(raw,live.first,target,live.second,ids,stamp) else null
+            if(exact!=null) result.add(VerifiedInventoryRoute(login,live.second,exact,true))
+            else if(login in manualLogins) {
+                val chosen=verifiedManualCampaignResponse(raw,live.first,target,live.second,stamp)
+                if(chosen!=null) manualFallback.add(VerifiedInventoryRoute(login,live.second,chosen,false))
+            }
+            // Full coverage takes priority; only explicitly selected channels can be partial fallback.
+            if(pending.complete && result.map { it.game }.toSet().containsAll(pending.idsByGame.keys)) break
+            if(!pending.complete && manualFallback.isNotEmpty()) break
+        }
+        result+manualFallback.filter { fallback->result.none { it.game==fallback.game } }
+    }
+
+    private fun verifiedChannelCampaigns(raw: String, channelId: String, target: TargetGame, now: Long): List<GqlDropCampaign>? {
+        val response=try { when(val x=JSONTokener(raw).nextValue()) { is JSONArray->x; is JSONObject->JSONArray().put(x); else->return null } } catch (_:Exception){return null}
+        if(response.length()!=1)return null
+        val item=response.optJSONObject(0)?:return null
+        if(item.optJSONArray("errors")?.length()?.let { it>0 }==true)return null
+        val channel=item.optJSONObject("data")?.optJSONObject("channel")?:return null
+        // This response belongs to exactly one request with the already resolved live channelID.
+        // Some persisted query editions omit the id field; if present it must agree.
+        if(channel.has("id") && !channel.isNull("id") && channel.optString("id")!=channelId)return null
+        if(channel.optJSONArray("viewerDropCampaigns")==null)return null
+        val parsed=parseAvailableDropsBatchResponse(raw,target,now)
+        return parsed.campaigns.takeIf { parsed.ok }
+    }
+    internal fun verifiedCampaignResponse(raw: String, channelId: String, target: TargetGame, game: String,
+                                          ids: Set<String>, now: Long): List<GqlDropCampaign>? {
+        val campaigns=verifiedChannelCampaigns(raw,channelId,target,now)?:return null
+        if(!CampaignRouting.coversExactPending(campaigns,game,ids,now))return null
+        return campaigns.filter { it.id in ids && it.gameKey==game }
+    }
+    internal fun verifiedManualCampaignResponse(raw: String, channelId: String, target: TargetGame, game: String, now: Long): List<GqlDropCampaign>? {
+        val campaigns=verifiedChannelCampaigns(raw,channelId,target,now)?:return null
+        // This function is called ONLY for an explicitly user-selected login after live target resolution.
+        // Positive exact per-channel watch eligibility is enough for deliberate manual playback,
+        // never a claim that all concurrent campaigns or a named-only campaign are covered.
+        return campaigns.filter { it.gameKey==game && it.isActiveAt(now) && it.hasWatchableDrops && it.watchProgress!=WatchProgress.COMPLETE }.takeIf { it.isNotEmpty() }
     }
 
     internal fun selectBalancedSampleIds(

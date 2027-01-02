@@ -191,4 +191,17 @@ class TwitchGqlClientTest {
         assertFalse(unknown.hasWatchableDrops);assertEquals(null,unknown.watchableDropCount)
     }
 
+    @Test fun exactPerChannelCoverageAndExplicitManualFallback() {
+        val now=Instant.parse("2027-01-03T00:00:00Z").toEpochMilli()
+        val raw="""[{"data":{"channel":{"id":"100","viewerDropCampaigns":[{"id":"general","name":"Daily","status":"ACTIVE","game":{"slug":"escape-from-tarkov"},"timeBasedDrops":[{"requiredMinutesWatched":30}]},{"id":"named","name":"Extra","status":"ACTIVE","game":{"slug":"escape-from-tarkov"},"timeBasedDrops":[{"requiredMinutesWatched":60}]},{"id":"paid","name":"Paid","status":"ACTIVE","game":{"slug":"escape-from-tarkov"},"timeBasedDrops":[{"requiredMinutesWatched":30,"requiredSubs":5}]}]}}}]"""
+        assertEquals(setOf("general","named"),TwitchGqlClient.verifiedCampaignResponse(raw,"100",TargetGame.EFT_ONLY,"eft",setOf("general","named"),now)?.map{it.id}?.toSet())
+        assertEquals(null,TwitchGqlClient.verifiedCampaignResponse(raw,"101",TargetGame.EFT_ONLY,"eft",setOf("general","named"),now))
+        assertEquals(null,TwitchGqlClient.verifiedCampaignResponse(raw,"100",TargetGame.EFT_ONLY,"eft",setOf("general","missing"),now))
+        assertEquals(null,TwitchGqlClient.verifiedCampaignResponse(raw,"100",TargetGame.EFT_ONLY,"eft",setOf("paid"),now))
+        assertEquals(setOf("general","named"),TwitchGqlClient.verifiedManualCampaignResponse(raw,"100",TargetGame.EFT_ONLY,"eft",now)?.map{it.id}?.toSet())
+        assertEquals(null,TwitchGqlClient.verifiedManualCampaignResponse(raw,"101",TargetGame.EFT_ONLY,"eft",now))
+        val omittedId=raw.replace("\"id\":\"100\",", "")
+        assertEquals(setOf("general","named"),TwitchGqlClient.verifiedManualCampaignResponse(omittedId,"100",TargetGame.EFT_ONLY,"eft",now)?.map{it.id}?.toSet())
+    }
+
 }

@@ -619,6 +619,9 @@ object TwitchScripts {
             inProgressDrops: [],
             campaignTitles: [],
             fullyClaimedCampaignIds: [],
+            pendingCampaignIds: [],
+            unresolvedPendingCampaigns: 0,
+            gqlCampaigns: [],
             endTimeTexts: [],
             progressSummaries: []
           };
@@ -935,6 +938,25 @@ object TwitchScripts {
                   !hasIncomplete && containerInProgress === 0 && claimBtnsInContainer.length === 0) {
                 if (out.fullyClaimedCampaignIds.indexOf(exactId) === -1) out.fullyClaimedCampaignIds.push(exactId);
               }
+              if (containerInProgress > 0 && hasIncomplete) {
+                // Only exact scoped IDs from official data attributes or explicit official campaign-detail links.
+                const ids=new Set();
+                if(exactId && /^[a-zA-Z0-9_-]{1,128}$/.test(exactId)) ids.add(exactId);
+                for(const a of container.querySelectorAll('a[href*="/drops/campaigns"]')) {
+                  try {
+                    const u=new URL(a.getAttribute('href')||'',location.href);
+                    if(u.protocol!=='https:'||!['www.twitch.tv','twitch.tv','m.twitch.tv'].includes(u.hostname))continue;
+                    const pathId=u.pathname.match(/^\/drops\/campaigns\/([a-zA-Z0-9_-]{1,128})\/?$/)?.[1];
+                    const queryId=u.pathname.replace(/\/$/,'')==='/drops/campaigns'?(u.searchParams.get('dropID')||u.searchParams.get('campaignID')):null;
+                    const id=pathId||queryId;
+                    if(id&&/^[a-zA-Z0-9_-]{1,128}$/.test(id))ids.add(id);
+                  }catch(_){}
+                }
+                if(ids.size===1 && nestedIds.every(id=>ids.has(id))) {
+                  const id=Array.from(ids)[0];
+                  if(!out.pendingCampaignIds.some(r=>r.id===id&&r.gameKey===gKey))out.pendingCampaignIds.push({id,gameKey:gKey});
+                } else out.unresolvedPendingCampaigns++;
+              }
               out.inProgressDropCount += containerInProgress;
               out.claimedInCampaignCount += containerClaimed;
 
@@ -944,6 +966,8 @@ object TwitchScripts {
               }
             }
 
+            // Existing passive network tap may yield structured campaign details from inventory itself.
+            out.gqlCampaigns = (Array.isArray(window.__tarkovGqlCampaigns) ? window.__tarkovGqlCampaigns : []).filter(c=>c&&matchesMode(c.gameKey,targetMode));
             out.completedDropCount = out.readyToClaimCount + out.claimedInCampaignCount;
             out.totalDropCount = out.inProgressDropCount + out.completedDropCount;
 
@@ -1070,6 +1094,10 @@ object TwitchScripts {
                 return;
               }
               if (typeof node !== 'object') return;
+              if (Array.isArray(node.dropCampaignsInProgress)) {
+                node.dropCampaignsInProgress.forEach(row=>{ const c=row&&row.dropCampaign?row.dropCampaign:row; if(c&&c.id&&c.game)rememberCampaign(c); });
+                window.__tarkovGqlResponseSeen = true;
+              }
               if (Array.isArray(node.dropCampaigns)) {
                 window.__tarkovGqlTotalCount = Math.max(window.__tarkovGqlTotalCount, node.dropCampaigns.length);
                 window.__tarkovGqlResponseSeen = true;
@@ -1175,6 +1203,8 @@ object TwitchScripts {
             gqlNonWatchableCount: 0,
             domWatchableCount: 0,
             domNonWatchCount: 0,
+            readyState: String(document.readyState || ''), bodyTextLength: 0, mainTextLength: 0, scriptCount: 0,
+            viewportWidth: Number(window.innerWidth || 0), viewportHeight: Number(window.innerHeight || 0),
             scanError: false,
             endTimeTexts: [],
             totalCampaigns: Number(window.__tarkovGqlTotalCount || 0)
@@ -1183,6 +1213,9 @@ object TwitchScripts {
           try {
             const main = document.querySelector('main') || document.body;
             const mainText = (main && main.innerText) ? main.innerText : '';
+            out.bodyTextLength = (document.body && document.body.innerText || '').length;
+            out.mainTextLength = mainText.length;
+            out.scriptCount = document.querySelectorAll ? document.querySelectorAll('script').length : 0;
 
             if (location.pathname.startsWith('/login') ||
                 document.querySelector('button[data-a-target="login-button"]') ||

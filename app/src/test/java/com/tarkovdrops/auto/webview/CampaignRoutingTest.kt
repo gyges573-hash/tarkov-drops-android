@@ -401,4 +401,13 @@ class CampaignRoutingTest {
         assertEquals(done,CampaignRouting.coldInventoryEvidence(JSONObject("""{"pageLoaded":true,"targetFound":true,"inProgressDropCount":0}""")))
     }
 
+    @Test fun emptyLoadedCampaignPageAndExactInventoryEvidence() {
+        assertTrue(CampaignRouting.isEmptyLoadedPage(JSONObject("""{"readyState":"complete","mainTextLength":0,"participantRules":[],"gqlCampaigns":[]}""")))
+        assertFalse(CampaignRouting.isEmptyLoadedPage(JSONObject("""{"readyState":"loading","mainTextLength":0}""")))
+        val full=CampaignRouting.pendingInventory(JSONObject("""{"pageLoaded":true,"targetFound":true,"inProgressDropCount":9,"unresolvedPendingCampaigns":0,"pendingCampaignIds":[{"id":"general","gameKey":"eft"},{"id":"named","gameKey":"eft"}]}"""),TargetGame.EFT_ONLY)
+        assertTrue(full.complete);assertEquals(setOf("general","named"),full.idsByGame["eft"])
+        val partial=CampaignRouting.pendingInventory(JSONObject("""{"pageLoaded":true,"targetFound":true,"inProgressDropCount":9,"unresolvedPendingCampaigns":1,"pendingCampaignIds":[{"id":"general","gameKey":"eft"}]}"""),TargetGame.EFT_ONLY)
+        assertFalse(partial.complete)
+    }
+
 }
